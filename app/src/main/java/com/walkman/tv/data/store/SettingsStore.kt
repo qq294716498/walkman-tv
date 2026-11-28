@@ -121,6 +121,7 @@ enum class FoliaAiPalette(
 /** WebView stage rendering resolution scale to tune TV smoothness vs sharpness. */
 @Serializable
 enum class FoliaRenderQuality(val label: String, val scale: Float) {
+    ULTRA_LOW("0.23× 极低省电", 0.23f),
     PERFORMANCE("0.5× 性能优先", 0.5f),
     BALANCED("0.75× 均衡推荐", 0.75f),
     ULTRA("1.0× 原生清晰", 1.0f),
