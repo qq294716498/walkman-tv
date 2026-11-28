@@ -27,9 +27,8 @@ private fun computeCeiling(claimed: Quality, spec: AudioSpec): Quality? = when (
     "FLAC" -> {
         val bits = spec.bitsPerSample ?: 16
         when {
-            // True 24-bit Hi-Res/Master. Many legitimate Master tracks are 24-bit/96kHz or 192kHz;
-            // only demote MASTER if the file isn't true 24-bit >=96kHz (e.g. 16-bit/44.1kHz or MP3).
-            bits > 16 -> if (spec.sampleRate >= 96_000) Quality.MASTER else Quality.HIRES
+            // True 24-bit. ≥176.4 kHz is the master threshold.
+            bits > 16 -> if (spec.sampleRate >= 176_400) Quality.MASTER else Quality.HIRES
             // 16-bit FLAC. Atmos 2.0 is delivered as 16/44.1 stereo render — let it through
             // without demoting.
             claimed == Quality.ATMOS || claimed == Quality.ATMOS_PLUS -> claimed
