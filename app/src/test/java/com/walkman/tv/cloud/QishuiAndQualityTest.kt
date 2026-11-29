@@ -126,4 +126,22 @@ class QishuiAndQualityTest {
         assertEquals(now + 3600_000L, QishuiProtocol.parseExpiryMs(3600, now))
         assertEquals(now + 6L * 3600_000L, QishuiProtocol.parseExpiryMs(null, now))
     }
+
+    @Test
+    fun displayQualityPreservesMasterFor24BitFlacAndStillClampsLowerFormats() {
+        val flac24_96 = com.walkman.tv.playback.AudioSpec("FLAC", 96_000, 24, null)
+        val flac24_48 = com.walkman.tv.playback.AudioSpec("FLAC", 48_000, 24, null)
+        val flac24_192 = com.walkman.tv.playback.AudioSpec("FLAC", 192_000, 24, null)
+        val flac16_44 = com.walkman.tv.playback.AudioSpec("FLAC", 44_100, 16, null)
+        val mp3_320 = com.walkman.tv.playback.AudioSpec("MP3", 44_100, null, 320)
+
+        assertEquals(Quality.MASTER, com.walkman.tv.playback.displayQuality(Quality.MASTER, flac24_96))
+        assertEquals(Quality.MASTER, com.walkman.tv.playback.displayQuality(Quality.MASTER, flac24_48))
+        assertEquals(Quality.MASTER, com.walkman.tv.playback.displayQuality(Quality.MASTER, flac24_192))
+        assertEquals(Quality.FLAC, com.walkman.tv.playback.displayQuality(Quality.MASTER, flac16_44))
+        assertEquals(Quality.K320, com.walkman.tv.playback.displayQuality(Quality.MASTER, mp3_320))
+        // Never promote a lower claimed tier.
+        assertEquals(Quality.HIRES, com.walkman.tv.playback.displayQuality(Quality.HIRES, flac24_192))
+        assertEquals(Quality.FLAC, com.walkman.tv.playback.displayQuality(Quality.FLAC, flac24_96))
+    }
 }

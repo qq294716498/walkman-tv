@@ -91,3 +91,24 @@ test('QuickJS preload supplies a compatible URLSearchParams implementation', () 
     query: 'source=kw&rid=MUSIC_123',
   })
 })
+
+test('QuickJS preload preserves wy master and qs sources during init', async () => {
+  const { context, nativeCalls } = loadPreloadWithoutNativeUrlSearchParams()
+
+  await vm.runInContext(`globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, {
+    status: true,
+    sources: {
+      wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'] },
+      qs: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+    },
+  })`, context)
+
+  const initCall = nativeCalls.find(c => c.action === 'init')
+  assert.ok(initCall, 'expected init native call')
+  assert.equal(initCall.data.status, true)
+  assert.deepEqual(
+    initCall.data.info.sources.wy.qualitys,
+    ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master'],
+  )
+  assert.deepEqual(initCall.data.info.sources.qs.qualitys, ['128k', '320k', 'flac'])
+})

@@ -243,17 +243,22 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
   const events = {
     request: null,
   }
-  const allSources = ['kw', 'kg', 'tx', 'wy', 'mg', 'local']
+  const allSources = ['kw', 'kg', 'tx', 'wy', 'mg', 'qs', 'qishui', 'dy', 'luna', 'local']
   // Whitelist that gates the script's declared `qualitys` at init time. Spec §2: the old
   // whitelist topped out at flac24bit, which silently truncated scripts that advertised hires
   // / atmos / atmos_plus / master so the host could never request those tiers. Extended per
   // the new lx-music-mobile release.
+  const extendedQualitys = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master']
   const supportQualitys = {
-    kw: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
-    kg: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
-    tx: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
-    wy: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
-    mg: ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'],
+    kw: extendedQualitys,
+    kg: extendedQualitys,
+    tx: extendedQualitys,
+    wy: extendedQualitys,
+    mg: extendedQualitys,
+    qs: extendedQualitys,
+    qishui: extendedQualitys,
+    dy: extendedQualitys,
+    luna: extendedQualitys,
     local: [],
   }
   const supportActions = {
@@ -262,6 +267,10 @@ globalThis.lx_setup = (key, id, name, description, version, author, homepage, ra
     tx: ['musicUrl'],
     wy: ['musicUrl'],
     mg: ['musicUrl'],
+    qs: ['musicUrl'],
+    qishui: ['musicUrl'],
+    dy: ['musicUrl'],
+    luna: ['musicUrl'],
     xm: ['musicUrl'],
     local: ['musicUrl', 'lyric', 'pic'],
   }

@@ -27,8 +27,14 @@ private fun computeCeiling(claimed: Quality, spec: AudioSpec): Quality? = when (
     "FLAC" -> {
         val bits = spec.bitsPerSample ?: 16
         when {
-            // True 24-bit. ≥176.4 kHz is the master threshold.
-            bits > 16 -> if (spec.sampleRate >= 176_400) Quality.MASTER else Quality.HIRES
+            // True 24-bit FLAC. NetEase 超清母带 and many QQ 臻品母带 tracks are 24-bit / 96 kHz
+            // (or 48 kHz), not only 192 kHz — keep claimed MASTER on true 24-bit ≥48 kHz FLAC
+            // while still clamping 16-bit FLAC or MP3 down.
+            bits > 16 -> when {
+                spec.sampleRate >= 176_400 -> Quality.MASTER
+                claimed == Quality.MASTER && spec.sampleRate >= 48_000 -> Quality.MASTER
+                else -> Quality.HIRES
+            }
             // 16-bit FLAC. Atmos 2.0 is delivered as 16/44.1 stereo render — let it through
             // without demoting.
             claimed == Quality.ATMOS || claimed == Quality.ATMOS_PLUS -> claimed
