@@ -72,6 +72,7 @@ private enum class StudioTab(val label: String, val badge: String) {
 @Composable
 fun LyricStyleStudioDialog(
     settings: Settings,
+    activeLyricStyle: LyricStyle = settings.lyricStyle,
     activeFoliaTemplate: FoliaTemplate,
     activeFoliaBackground: FoliaBackground,
     currentMoodLabel: String?,
@@ -146,7 +147,12 @@ fun LyricStyleStudioDialog(
                                 LyricStyle.CLASSIC -> "经典"
                                 LyricStyle.APPLE -> "类苹果"
                                 LyricStyle.FOLIA_WEBVIEW -> if (settings.foliaRandomTemplate) {
-                                    "随机 · ${activeFoliaTemplate.label.substringBefore(" · ")}"
+                                    val picked = when (activeLyricStyle) {
+                                        LyricStyle.CLASSIC -> "经典"
+                                        LyricStyle.APPLE -> "类苹果"
+                                        LyricStyle.FOLIA_WEBVIEW -> activeFoliaTemplate.label.substringBefore(" · ")
+                                    }
+                                    "随机 · $picked"
                                 } else {
                                     "Folia · ${activeFoliaTemplate.label}"
                                 }
@@ -278,6 +284,7 @@ fun LyricStyleStudioDialog(
                     when (activeTab) {
                         StudioTab.TEMPLATES -> TemplatesPane(
                             settings = settings,
+                            activeLyricStyle = activeLyricStyle,
                             activeTemplate = activeFoliaTemplate,
                             accent = currentAccent,
                             bright = currentBright,
@@ -429,6 +436,7 @@ private fun CompactLyricStyleDialog(
 @Composable
 private fun TemplatesPane(
     settings: Settings,
+    activeLyricStyle: LyricStyle,
     activeTemplate: FoliaTemplate,
     accent: Color,
     bright: Color,
@@ -552,8 +560,13 @@ private fun TemplatesPane(
                             .clip(RoundedCornerShape(8.dp)),
                     )
                     Spacer(Modifier.height(5.dp))
+                    val randomPickedLabel = when (activeLyricStyle) {
+                        LyricStyle.CLASSIC -> "经典"
+                        LyricStyle.APPLE -> "类苹果"
+                        LyricStyle.FOLIA_WEBVIEW -> activeTemplate.label.substringBefore(" · ")
+                    }
                     Text(
-                        if (active) "随机 · ${activeTemplate.label.substringBefore(" · ")}" else "随机",
+                        if (active) "随机 · $randomPickedLabel" else "随机（含经典/类苹果）",
                         color = if (active) bright else AppColors.TextPrimary,
                         fontSize = 12.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,

@@ -124,11 +124,54 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
     if (wantsFocus) tryRequestFocus(playFocus)
   }
 
+  var foliaTemplateShuffleTick by remember { mutableStateOf(0) }
+  var foliaBgShuffleTick by remember { mutableStateOf(0) }
+  // 随机模式下，原生「经典」和「类苹果」也会与 Folia 17 个动态舞台模板一起参与随机。
+  val randomLyricChoice = remember(
+    track?.id,
+    settings.lyricStyle,
+    settings.foliaRandomTemplate,
+    foliaTemplateShuffleTick,
+  ) {
+    if (settings.lyricStyle == com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW &&
+      settings.foliaRandomTemplate
+    ) {
+      val pool: List<Any> = listOf(
+        com.walkman.tv.data.store.LyricStyle.CLASSIC,
+        com.walkman.tv.data.store.LyricStyle.APPLE,
+      ) + com.walkman.tv.data.store.FoliaTemplate.entries.filter {
+        it != com.walkman.tv.data.store.FoliaTemplate.STILL
+      }
+      val seed = abs((track?.id?.hashCode() ?: 0) * 31 + foliaTemplateShuffleTick * 17)
+      pool[seed % pool.size]
+    } else {
+      null
+    }
+  }
+  val effectiveLyricStyle = when (randomLyricChoice) {
+    is com.walkman.tv.data.store.LyricStyle -> randomLyricChoice
+    is com.walkman.tv.data.store.FoliaTemplate -> com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW
+    else -> settings.lyricStyle
+  }
+  val effectiveFoliaTemplate = (randomLyricChoice as? com.walkman.tv.data.store.FoliaTemplate)
+    ?: settings.foliaTemplate
+  val effectiveFoliaBackground = remember(track?.id, settings.foliaRandomBackground, settings.foliaBackground, foliaBgShuffleTick) {
+    if (!settings.foliaRandomBackground) {
+      settings.foliaBackground
+    } else {
+      val pool = com.walkman.tv.data.store.FoliaBackground.entries.filter {
+        it != com.walkman.tv.data.store.FoliaBackground.PURE
+      }
+      val seed = abs((track?.id?.hashCode() ?: 0) * 13 + foliaBgShuffleTick * 23)
+      pool[seed % pool.size]
+    }
+  }
+
   // 播放控件自动隐藏：空闲 5 秒隐藏进度条 + 控制栏。隐藏后 Compose 内没有焦点，按键只会落到
   // Activity，所以在 Activity.dispatchKeyEvent 层拦截：方向键 / 确认键只负责唤出控件（吞掉该次
   // 按键，避免确认键误触暂停）；返回、菜单、媒体键照常放行。
   val isFoliaWebViewActive = settings.foliaWebViewEnabled &&
-    settings.lyricStyle == com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW
+    effectiveLyricStyle == com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW
   var controlsVisible by remember { mutableStateOf(true) }
   var idleTick by remember { mutableStateOf(0) }
   val autoHideActive = (settings.autoHidePlayerControls || isFoliaWebViewActive) && wantsFocus
@@ -256,27 +299,6 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
         Text("暂无播放", color = AppColors.TextSecondary)
       }
       return@Box
-    }
-
-    var foliaTemplateShuffleTick by remember { mutableStateOf(0) }
-    var foliaBgShuffleTick by remember { mutableStateOf(0) }
-    val effectiveFoliaTemplate = remember(track.id, settings.foliaRandomTemplate, settings.foliaTemplate, foliaTemplateShuffleTick) {
-      if (!settings.foliaRandomTemplate) {
-        settings.foliaTemplate
-      } else {
-        val pool = com.walkman.tv.data.store.FoliaTemplate.entries.filter { it != com.walkman.tv.data.store.FoliaTemplate.STILL }
-        val seed = abs(track.id.hashCode() * 31 + foliaTemplateShuffleTick * 17)
-        pool[seed % pool.size]
-      }
-    }
-    val effectiveFoliaBackground = remember(track.id, settings.foliaRandomBackground, settings.foliaBackground, foliaBgShuffleTick) {
-      if (!settings.foliaRandomBackground) {
-        settings.foliaBackground
-      } else {
-        val pool = com.walkman.tv.data.store.FoliaBackground.entries.filter { it != com.walkman.tv.data.store.FoliaBackground.PURE }
-        val seed = abs(track.id.hashCode() * 13 + foliaBgShuffleTick * 23)
-        pool[seed % pool.size]
-      }
     }
 
     if (isFoliaWebViewActive) {
@@ -475,7 +497,7 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
               lyrics,
               state.positionMs,
               lyricSize = lyricSize,
-              lyricStyle = settings.lyricStyle,
+              lyricStyle = effectiveLyricStyle,
               isPlaying = state.isPlaying,
               showTranslation = settings.showLyricTranslation,
               accentColor = effectiveAccent,
@@ -598,6 +620,7 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
     if (showLyricStyleDialog) {
       LyricStyleStudioDialog(
         settings = settings,
+        activeLyricStyle = effectiveLyricStyle,
         activeFoliaTemplate = effectiveFoliaTemplate,
         activeFoliaBackground = effectiveFoliaBackground,
         currentMoodLabel = activeTheme?.moodLabel,

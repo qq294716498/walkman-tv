@@ -59,6 +59,129 @@ private const val FOLIA_ENTRY_URL = "https://$FOLIA_ORIGIN_HOST${FOLIA_ASSET_PRE
  * External album cover URLs are proxied through `/__cover__` with `Access-Control-Allow-Origin: *`
  * so WebGL texture uploads never fail CORS on CDNs like QQ Music (`y.gtimg.cn`).
  */
+/**
+ * Holds a single warm WebView instance across PlayerScreen open/close cycles so entering
+ * the lyric stage never reloads dozens of ES modules or recompiles WebGL shaders.
+ */
+private object FoliaWebViewPool {
+    var webView: WebView? = null
+    var pageReady: Boolean = false
+    var jsReady: Boolean = false
+    var lastLyricsIdentity: Int = 0
+    var onReadyCallback: (() -> Unit)? = null
+    var onErrorCallback: ((String) -> Unit)? = null
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun obtain(
+        context: Context,
+        httpClient: okhttp3.OkHttpClient,
+        mainHandler: Handler,
+    ): WebView {
+        webView?.let { existing ->
+            (existing.parent as? ViewGroup)?.removeView(existing)
+            existing.onResume()
+            existing.resumeTimers()
+            return existing
+        }
+        val appCtx = context.applicationContext
+        val created = WebView(appCtx).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            // IMPORTANT: Do NOT force LAYER_TYPE_HARDWARE here — WebView uses Chromium's
+            // native GPU compositor by default, and forcing an offscreen hardware layer
+            // breaks WebGL canvas compositing (black screen) on many Android TV GPUs.
+            setBackgroundColor(android.graphics.Color.parseColor("#070A12"))
+            isFocusable = false
+            isFocusableInTouchMode = false
+            isClickable = false
+            isLongClickable = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
+                mediaPlaybackRequiresUserGesture = false
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            addJavascriptInterface(
+                object {
+                    @JavascriptInterface
+                    fun onReady() {
+                        mainHandler.post {
+                            jsReady = true
+                            onReadyCallback?.invoke()
+                        }
+                    }
+                },
+                "FoliaNative",
+            )
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                    if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                        Log.e(TAG, "JS ERROR: ${msg.message()} (${msg.sourceId()}:${msg.lineNumber()})")
+                        mainHandler.post {
+                            if (!msg.message().contains("ReadPixels")) {
+                                onErrorCallback?.invoke(msg.message())
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+            webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    if (uri.host != FOLIA_ORIGIN_HOST) return null
+                    val path = uri.path ?: "${FOLIA_ASSET_PREFIX}tv-stage.html"
+                    if (path == FOLIA_COVER_PROXY_PATH) {
+                        return serveProxiedCover(httpClient, uri.getQueryParameter("url"))
+                    }
+                    return serveFoliaAsset(appCtx, path)
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    pageReady = true
+                    onReadyCallback?.invoke()
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?,
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        val desc = error?.description?.toString() ?: "load error"
+                        Log.e(TAG, "WebView main frame error: $desc")
+                        mainHandler.post { onErrorCallback?.invoke(desc) }
+                    }
+                }
+            }
+            loadUrl(FOLIA_ENTRY_URL)
+        }
+        webView = created
+        return created
+    }
+
+    fun park(wv: WebView?) {
+        if (wv == null) return
+        runCatching {
+            wv.evaluateJavascript("if(window.__foliaTick){window.__foliaTick(0, false, 0, true);}", null)
+            wv.onPause()
+            (wv.parent as? ViewGroup)?.removeView(wv)
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun FoliaWebViewStage(
@@ -88,17 +211,33 @@ fun FoliaWebViewStage(
     val controller = appContainer.playbackController
     val httpClient = appContainer.httpClient
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var pageReady by remember { mutableStateOf(false) }
-    var jsReady by remember { mutableStateOf(false) }
+    var readyTick by remember { mutableStateOf(if (FoliaWebViewPool.pageReady || FoliaWebViewPool.jsReady) 1 else 0) }
     var stageError by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    val stateJson = remember(
+    DisposableEffect(Unit) {
+        FoliaWebViewPool.onReadyCallback = { readyTick++ }
+        FoliaWebViewPool.onErrorCallback = { msg -> if (stageError == null) stageError = msg }
+        onDispose {
+            FoliaWebViewPool.onReadyCallback = null
+            FoliaWebViewPool.onErrorCallback = null
+            FoliaWebViewPool.park(webViewRef)
+            webViewRef = null
+        }
+    }
+
+    val lyricsIdentity = remember(track.id, lyrics) {
+        31 * track.id.hashCode() + lyrics.hashCode()
+    }
+
+    LaunchedEffect(
+        readyTick,
+        webViewRef,
         track.id,
         track.name,
         track.singer,
         track.picURL,
-        lyrics,
+        lyricsIdentity,
         template,
         background,
         beatReactive,
@@ -117,9 +256,13 @@ fun FoliaWebViewStage(
         orbPrimary,
         orbSecondary,
     ) {
-        buildStateJson(
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (!FoliaWebViewPool.pageReady && !FoliaWebViewPool.jsReady) return@LaunchedEffect
+        val includeLyrics = FoliaWebViewPool.lastLyricsIdentity != lyricsIdentity
+        val stateJson = buildStateJson(
             track = track,
             lyrics = lyrics,
+            includeLyrics = includeLyrics,
             template = template,
             background = background,
             beatReactive = beatReactive,
@@ -138,11 +281,7 @@ fun FoliaWebViewStage(
             orb1 = if (orbPrimary.alpha > 0.05f) orbPrimary else Color(0xFF1E3A8A),
             orb2 = if (orbSecondary.alpha > 0.05f) orbSecondary else Color(0xFF312E81),
         )
-    }
-
-    LaunchedEffect(pageReady, jsReady, stateJson, webViewRef) {
-        val wv = webViewRef ?: return@LaunchedEffect
-        if (!pageReady && !jsReady) return@LaunchedEffect
+        if (includeLyrics) FoliaWebViewPool.lastLyricsIdentity = lyricsIdentity
         val safeJson = stateJson
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
@@ -152,36 +291,38 @@ fun FoliaWebViewStage(
         )
         val pos = controller.player.currentPosition.coerceAtLeast(0L)
         wv.evaluateJavascript(
-            "if(window.__foliaTick){window.__foliaTick($pos, $isPlaying, 0);}",
+            "if(window.__foliaTick){window.__foliaTick($pos, $isPlaying, 0, true);}",
             null,
         )
     }
 
-    LaunchedEffect(pageReady, jsReady, isPlaying, webViewRef) {
+    // Smooth low-IPC clock sync: JS advances playback time monotonically in rAF using
+    // performance.now() and gently corrects drift, so we only need 500ms calibration (or
+    // 120ms when beatReactive audio level is enabled) instead of hammering WebView every 50ms.
+    LaunchedEffect(readyTick, isPlaying, beatReactive, track.id, webViewRef) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (!pageReady && !jsReady) return@LaunchedEffect
+        if (!FoliaWebViewPool.pageReady && !FoliaWebViewPool.jsReady) return@LaunchedEffect
+        var lastSentPos = -1L
+        var first = true
         while (true) {
             val pos = controller.player.currentPosition.coerceAtLeast(0L)
-            val level = controller.audioLevel.value.coerceIn(0f, 1f)
-            wv.evaluateJavascript(
-                "if(window.__foliaTick){window.__foliaTick($pos, $isPlaying, $level);}",
-                null,
-            )
-            delay(if (isPlaying) 50L else 250L)
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef?.apply {
-                removeJavascriptInterface("FoliaNative")
-                stopLoading()
-                onPause()
-                clearHistory()
-                loadUrl("about:blank")
-                destroy()
+            val level = if (beatReactive && isPlaying) controller.audioLevel.value.coerceIn(0f, 1f) else 0f
+            if (first || isPlaying || pos != lastSentPos) {
+                val snap = first || !isPlaying
+                wv.evaluateJavascript(
+                    "if(window.__foliaTick){window.__foliaTick($pos, $isPlaying, $level, $snap);}",
+                    null,
+                )
+                lastSentPos = pos
+                first = false
             }
-            webViewRef = null
+            delay(
+                when {
+                    !isPlaying -> 250L
+                    beatReactive -> 120L
+                    else -> 500L
+                },
+            )
         }
     }
 
@@ -189,86 +330,11 @@ fun FoliaWebViewStage(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                WebView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    )
-                    // IMPORTANT: Do NOT force LAYER_TYPE_HARDWARE here — WebView uses Chromium's
-                    // native GPU compositor by default, and forcing an offscreen hardware layer
-                    // breaks WebGL canvas compositing (black screen) on many Android TV GPUs.
-                    setBackgroundColor(android.graphics.Color.parseColor("#070A12"))
-                    isFocusable = false
-                    isFocusableInTouchMode = false
-                    isClickable = false
-                    isLongClickable = false
-                    overScrollMode = View.OVER_SCROLL_NEVER
-                    settings.apply {
-                        javaScriptEnabled = true
-                        domStorageEnabled = true
-                        databaseEnabled = true
-                        allowFileAccess = true
-                        allowContentAccess = true
-                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                        cacheMode = WebSettings.LOAD_DEFAULT
-                        mediaPlaybackRequiresUserGesture = false
-                        useWideViewPort = true
-                        loadWithOverviewMode = true
+                FoliaWebViewPool.obtain(ctx, httpClient, mainHandler).also { wv ->
+                    webViewRef = wv
+                    if (FoliaWebViewPool.pageReady || FoliaWebViewPool.jsReady) {
+                        readyTick++
                     }
-                    addJavascriptInterface(
-                        object {
-                            @JavascriptInterface
-                            fun onReady() {
-                                mainHandler.post { jsReady = true }
-                            }
-                        },
-                        "FoliaNative",
-                    )
-                    webChromeClient = object : WebChromeClient() {
-                        override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
-                            if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                                Log.e(TAG, "JS ERROR: ${msg.message()} (${msg.sourceId()}:${msg.lineNumber()})")
-                                mainHandler.post {
-                                    if (stageError == null && !msg.message().contains("ReadPixels")) {
-                                        stageError = msg.message()
-                                    }
-                                }
-                            }
-                            return true
-                        }
-                    }
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldInterceptRequest(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                        ): WebResourceResponse? {
-                            val uri = request?.url ?: return null
-                            if (uri.host != FOLIA_ORIGIN_HOST) return null
-                            val path = uri.path ?: "${FOLIA_ASSET_PREFIX}tv-stage.html"
-                            if (path == FOLIA_COVER_PROXY_PATH) {
-                                return serveProxiedCover(httpClient, uri.getQueryParameter("url"))
-                            }
-                            return serveFoliaAsset(ctx, path)
-                        }
-
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            pageReady = true
-                        }
-
-                        override fun onReceivedError(
-                            view: WebView?,
-                            request: WebResourceRequest?,
-                            error: WebResourceError?,
-                        ) {
-                            if (request?.isForMainFrame == true) {
-                                val desc = error?.description?.toString() ?: "load error"
-                                Log.e(TAG, "WebView main frame error: $desc")
-                                mainHandler.post { stageError = desc }
-                            }
-                        }
-                    }
-                    webViewRef = this
-                    loadUrl(FOLIA_ENTRY_URL)
                 }
             },
         )
@@ -405,6 +471,7 @@ private fun Color.toHexRgb(): String {
 private fun buildStateJson(
     track: Track,
     lyrics: List<LyricLine>,
+    includeLyrics: Boolean = true,
     template: FoliaTemplate,
     background: FoliaBackground,
     beatReactive: Boolean,
@@ -449,15 +516,17 @@ private fun buildStateJson(
     trackObj.put("picURL", toProxiedCoverUrl(track.picURL))
     root.put("track", trackObj)
 
-    val arr = JSONArray()
-    for (line in lyrics) {
-        if (line.text.isBlank()) continue
-        val item = JSONObject()
-        item.put("t", line.time.coerceAtLeast(0.0))
-        item.put("text", line.text)
-        item.put("trans", line.translation ?: "")
-        arr.put(item)
+    if (includeLyrics) {
+        val arr = JSONArray()
+        for (line in lyrics) {
+            if (line.text.isBlank()) continue
+            val item = JSONObject()
+            item.put("t", line.time.coerceAtLeast(0.0))
+            item.put("text", line.text)
+            item.put("trans", line.translation ?: "")
+            arr.put(item)
+        }
+        root.put("lyrics", arr)
     }
-    root.put("lyrics", arr)
     return root.toString()
 }

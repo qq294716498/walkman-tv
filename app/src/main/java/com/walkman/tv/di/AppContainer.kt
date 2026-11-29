@@ -13,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
@@ -272,6 +273,31 @@ class AppContainer(val appContext: Context) {
             // any custom-source needed to resolve URLs is ready.
             val snapshot = playbackSnapshotStore.load()
             playbackController.restoreSnapshot(snapshot)
+
+            // LX Sync Server: match lx-music behavior — silently sync on startup if previously
+            // connected, and debounce-sync whenever local favorites or custom playlists change.
+            if (lxSyncClient.state.value.connected) {
+                appScope.launch {
+                    runCatching { lxSyncClient.autoSyncIfConnected(isLocalEdit = false) }
+                }
+            }
+            var lxEditSyncJob: kotlinx.coroutines.Job? = null
+            kotlinx.coroutines.flow.combine(
+                libraryStore.love.map { it.tracks.map { t -> t.id } },
+                libraryStore.userLists.map { lists -> lists.map { p -> p.id to p.tracks.map { t -> t.id } } },
+            ) { loveIds, listIds -> loveIds to listIds }
+                .distinctUntilChanged()
+                .drop(1)
+                .onEach {
+                    if (lxSyncClient.state.value.connected && !lxSyncClient.isRecentlyAppliedRemote()) {
+                        lxEditSyncJob?.cancel()
+                        lxEditSyncJob = appScope.launch {
+                            kotlinx.coroutines.delay(3_000L)
+                            runCatching { lxSyncClient.autoSyncIfConnected(isLocalEdit = true) }
+                        }
+                    }
+                }
+                .launchIn(appScope)
 
             // Auto-save the snapshot whenever queue/index/isPlaying changes. distinctUntilChanged
             // already coalesces the high-frequency position ticks since we only project the three

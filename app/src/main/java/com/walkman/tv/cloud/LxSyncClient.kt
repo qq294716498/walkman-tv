@@ -134,12 +134,32 @@ class LxSyncClient(
         )
     }
 
+    @Volatile private var lastRemoteApplyAtMs: Long = 0L
+
+    fun isRecentlyAppliedRemote(): Boolean =
+        System.currentTimeMillis() - lastRemoteApplyAtMs < 4_000L
+
     fun disconnect() {
         cachedServerId = ""
         cachedClientId = ""
         cachedClientKey = ""
         prefs.edit().clear().apply()
         _state.value = State()
+    }
+
+    /**
+     * Silently sync once in the background if a server was previously connected, matching
+     * lx-music's automatic startup & local-change sync behavior without prompting for credentials.
+     */
+    suspend fun autoSyncIfConnected(isLocalEdit: Boolean = false): Result<String>? {
+        val st = _state.value
+        if (!st.connected || st.syncing || st.serverUrl.isBlank()) return null
+        if (isLocalEdit && (st.syncMode == SyncMode.OVERWRITE_REMOTE_LOCAL || isRecentlyAppliedRemote())) {
+            return null
+        }
+        return runCatching {
+            connectAndSync(st.serverUrl, st.authCode, st.syncMode)
+        }.getOrElse { Result.failure(it) }
     }
 
     suspend fun connectAndSync(
@@ -353,11 +373,13 @@ class LxSyncClient(
                                         addAll(parsed.userLists)
                                     }
                                     val replaceAll = syncMode == SyncMode.OVERWRITE_REMOTE_LOCAL
+                                    lastRemoteApplyAtMs = System.currentTimeMillis()
                                     libraryStore.applyLxSync(
                                         loveTracks = parsed.loveList,
                                         syncedUserLists = allUserLists,
                                         replaceAll = replaceAll,
                                     )
+                                    lastRemoteApplyAtMs = System.currentTimeMillis()
                                     didReceiveRemoteData = true
                                     syncedListsCount = allUserLists.size + if (parsed.loveList.isNotEmpty()) 1 else 0
                                     syncedTracksCount = parsed.loveList.size + allUserLists.sumOf { it.tracks.size }
