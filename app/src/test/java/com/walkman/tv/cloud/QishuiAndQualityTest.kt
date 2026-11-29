@@ -144,4 +144,14 @@ class QishuiAndQualityTest {
         assertEquals(Quality.HIRES, com.walkman.tv.playback.displayQuality(Quality.HIRES, flac24_192))
         assertEquals(Quality.FLAC, com.walkman.tv.playback.displayQuality(Quality.FLAC, flac24_96))
     }
+
+    @Test
+    fun qishuiDecodeMediaUrlHandlesPlainAndBase64Urls() {
+        val plain = "https://v3-luna.douyinvod.com/audio.m4a"
+        val b64 = java.util.Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+        assertEquals(plain, QishuiProtocol.decodeMediaUrl("", b64))
+        assertEquals(plain, QishuiProtocol.decodeMediaUrl(plain))
+        assertEquals("https://cdn.example.com/a.mp3", QishuiProtocol.decodeMediaUrl("//cdn.example.com/a.mp3"))
+        assertEquals(null, QishuiProtocol.decodeMediaUrl("", "not-a-url"))
+    }
 }

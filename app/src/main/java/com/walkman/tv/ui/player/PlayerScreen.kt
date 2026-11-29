@@ -319,10 +319,12 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
         fontScale = settings.foliaFontScale,
         moodLabel = activeTheme?.moodLabel ?: "",
         isPlaying = state.isPlaying,
-        accentColor = effectiveAccent,
-        brightColor = effectiveBright,
-        orbPrimary = orbPrimary,
-        orbSecondary = orbSecondary,
+        // Pass un-animated target colors to FoliaWebViewStage so Compose's 800ms color
+        // animation doesn't fire ~48 redundant evaluateJavascript(__foliaState) calls per song switch.
+        accentColor = activeTheme?.accent ?: AppColors.AccentGreen,
+        brightColor = activeTheme?.bright ?: AppColors.LyricActive,
+        orbPrimary = activeTheme?.orbPrimary ?: Color.Transparent,
+        orbSecondary = activeTheme?.orbSecondary ?: Color.Transparent,
         showDebugInfo = settings.showDebugInfo,
         modifier = Modifier.fillMaxSize(),
       )

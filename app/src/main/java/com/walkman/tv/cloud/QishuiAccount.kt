@@ -354,12 +354,16 @@ class QishuiAccount(
             val cursor = if (first || prev == null) FeedCursor() else prev
             val totalReq = ++feedTotalRequests
             val prefObj = JSONObject()
-                .put("scene_mode_id", sceneId ?: JSONObject.NULL)
-                .put("scene_mode_select_time", if (sceneId != null) cursor.selectedAt else JSONObject.NULL)
-                .put("preference_mode", preference ?: JSONObject.NULL)
                 .put("total_request_count", totalReq)
                 .put("preference_mode_request_count", cursor.count + 1)
                 .put("current_mode_request_count", cursor.count + 1)
+            if (sceneId != null) {
+                prefObj.put("scene_mode_id", sceneId)
+                prefObj.put("scene_mode_select_time", cursor.selectedAt)
+            }
+            if (preference != null) {
+                prefObj.put("preference_mode", preference)
+            }
             val body = JSONObject()
                 .put("played_media", JSONArray())
                 .put("is_first_request", cursor.count == 0)
@@ -367,15 +371,19 @@ class QishuiAccount(
                 .put("is_did_first_request", false)
                 .put("count", count.coerceIn(1, 50))
                 .put("feed_preference", prefObj)
-            val data = platformPost("/feed/song-tab/", body, requireAuth = false)
+            val data = platformPost("/feed/song-tab/", body, requireAuth = false, preferAuth = true)
             cursor.count++
             feedCursors[cursorKey] = cursor
-            val items = data.optJSONArray("items") ?: return@withContext emptyList()
+            val items = data.optJSONArray("items")
+                ?: data.optJSONArray("media_list")
+                ?: data.optJSONArray("feed_items")
+                ?: data.optJSONArray("tracks")
+                ?: return@withContext emptyList()
             val tracks = mutableListOf<Track>()
             for (i in 0 until items.length()) {
                 val item = items.optJSONObject(i) ?: continue
-                val type = item.optString("type")
-                if (type.isNotEmpty() && type != "track") continue
+                val type = item.optString("type").lowercase()
+                if (type in setOf("ad", "banner", "playlist", "video", "mv")) continue
                 parseTrack(item)?.let(tracks::add)
             }
             tracks.distinctBy { it.id }
@@ -570,8 +578,8 @@ class QishuiAccount(
     }
 
     /**
-     * Last-resort plaintext audio URL resolver via Qishui car `/media/mget/`.
-     * Never decrypts CENC/spade_a streams — only returns unencrypted URLs when present.
+     * Plaintext audio URL resolver via Qishui car `/media/mget/`.
+     * Handles both JSONArray and JSONObject `video_list` formats plus base64-encoded ByteDance URLs.
      */
     suspend fun resolvePlaintextAudio(trackId: String, preferred: Quality): String? = withContext(Dispatchers.IO) {
         val entity = fetchTrackEntity(trackId) ?: return@withContext null
@@ -592,22 +600,35 @@ class QishuiAccount(
                 is String -> runCatching { JSONObject(rawVm) }.getOrNull()
                 else -> null
             }
-            val list = vmObj?.optJSONArray("video_list")
-            if (list != null) {
-                for (i in 0 until list.length()) {
-                    val item = list.optJSONObject(i) ?: continue
-                    if (isEncryptedAudio(item)) continue
-                    val u = item.optString("main_url").trim()
-                    if (!u.startsWith("https://")) continue
-                    val meta = item.optJSONObject("video_meta")
-                    val qRank = qishuiQualityRank(meta?.optString("quality"))
-                    val br = meta?.optLong("bitrate", 0L) ?: 0L
-                    candidates += Candidate(u, qRank, br)
+            val videoItems = mutableListOf<JSONObject>()
+            when (val rawList = vmObj?.opt("video_list")) {
+                is JSONArray -> {
+                    for (i in 0 until rawList.length()) {
+                        rawList.optJSONObject(i)?.let(videoItems::add)
+                    }
                 }
+                is JSONObject -> {
+                    val keys = rawList.keys()
+                    while (keys.hasNext()) {
+                        rawList.optJSONObject(keys.next())?.let(videoItems::add)
+                    }
+                }
+            }
+            for (item in videoItems) {
+                if (isEncryptedAudio(item)) continue
+                val u = QishuiProtocol.decodeMediaUrl(
+                    item.optString("main_url"),
+                    item.optString("backup_url_1"),
+                    item.optString("url"),
+                ) ?: continue
+                val meta = item.optJSONObject("video_meta")
+                val qRank = qishuiQualityRank(meta?.optString("quality") ?: item.optString("definition"))
+                val br = meta?.optLong("bitrate", 0L) ?: item.optLong("bitrate", 0L)
+                candidates += Candidate(u, qRank, br)
             }
             if (candidates.isEmpty()) {
                 val playInfoUrl = vmInfo.optString("url_player_info").trim()
-                if (playInfoUrl.startsWith("https://")) {
+                if (playInfoUrl.startsWith("https://") || playInfoUrl.startsWith("http://")) {
                     val infoJson = runCatching {
                         executeJson(Request.Builder().url(playInfoUrl).header("User-Agent", QishuiProtocol.UA).build())
                     }.getOrNull()
@@ -618,8 +639,10 @@ class QishuiAccount(
                         for (i in 0 until piList.length()) {
                             val item = piList.optJSONObject(i) ?: continue
                             if (isEncryptedAudio(item)) continue
-                            val u = item.optString("MainPlayUrl").trim()
-                            if (!u.startsWith("https://")) continue
+                            val u = QishuiProtocol.decodeMediaUrl(
+                                item.optString("MainPlayUrl"),
+                                item.optString("BackupPlayUrl"),
+                            ) ?: continue
                             candidates += Candidate(
                                 url = u,
                                 rank = qishuiQualityRank(item.optString("Quality")),
@@ -644,7 +667,7 @@ class QishuiAccount(
         val body = JSONObject()
             .put("media_list", JSONArray().put(JSONObject().put("id", trackId).put("type", "track")))
             .put("card_context", JSONObject())
-        val data = platformPost("/media/mget/", body, requireAuth = false)
+        val data = platformPost("/media/mget/", body, requireAuth = false, preferAuth = true)
         val arr = data.optJSONArray("media_list") ?: return null
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
@@ -696,42 +719,51 @@ class QishuiAccount(
         body: JSONObject,
         requireAuth: Boolean,
         explicitSession: Session? = null,
+        preferAuth: Boolean = false,
     ): JSONObject {
         val authSession = when {
             explicitSession != null -> explicitSession
             requireAuth -> ensureFreshSession(activeSession() ?: throw IllegalStateException("请先登录汽水音乐账号"))
+            preferAuth -> activeSession()?.let { runCatching { ensureFreshSession(it) }.getOrNull() }
             else -> null
         }
-        val contextSession = authSession ?: activeSession()
-        val devId = contextSession?.deviceId ?: deviceId
-        val payload = JSONObject(body.toString())
-        val commonParams = JSONObject()
-        if (!contextSession?.id.isNullOrBlank()) {
-            commonParams.put("user_id", contextSession!!.id)
-        }
-        payload.put("common_params", commonParams)
-        val payloadBytes = payload.toString().toRequestBody(JSON_MEDIA)
 
         if (authSession != null) {
-            val url = platformUrl("https://open.douyin.com", path, emptyMap(), devId)
-            val headers = QishuiProtocol.buildGuardHeaders(
-                ticket = authSession.ticket,
-                guardKeyB64 = authSession.guardKeyB64,
-                guardCert = authSession.guardCert,
-                guardTsSign = authSession.guardTsSign,
-                path = path,
-            )
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", QishuiProtocol.UA)
-                .apply { headers.forEach { (k, v) -> header(k, v) } }
-                .post(payloadBytes)
-                .build()
-            val resp = executeJson(req)
-            return resp.optJSONObject("data") ?: JSONObject()
+            val authedResult = runCatching {
+                val payload = JSONObject(body.toString())
+                val commonParams = JSONObject()
+                if (authSession.id.isNotBlank()) commonParams.put("user_id", authSession.id)
+                payload.put("common_params", commonParams)
+                val payloadBytes = payload.toString().toRequestBody(JSON_MEDIA)
+                val url = platformUrl("https://open.douyin.com", path, emptyMap(), authSession.deviceId)
+                val headers = QishuiProtocol.buildGuardHeaders(
+                    ticket = authSession.ticket,
+                    guardKeyB64 = authSession.guardKeyB64,
+                    guardCert = authSession.guardCert,
+                    guardTsSign = authSession.guardTsSign,
+                    path = path,
+                )
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", QishuiProtocol.UA)
+                    .apply { headers.forEach { (k, v) -> header(k, v) } }
+                    .post(payloadBytes)
+                    .build()
+                val resp = executeJson(req)
+                resp.optJSONObject("data") ?: JSONObject()
+            }
+            if (authedResult.isSuccess || requireAuth || explicitSession != null) {
+                return authedResult.getOrThrow()
+            }
+            Log.w(TAG, "Authed Qishui POST $path failed, falling back to guest token: ${authedResult.exceptionOrNull()?.message}")
         }
 
-        // Public / feed / catalog call using client_token (+ optional user_id in common_params).
+        // Public / feed / catalog call using guest client_token.
+        val devId = deviceId
+        val payload = JSONObject(body.toString())
+        payload.put("common_params", JSONObject())
+        val payloadBytes = payload.toString().toRequestBody(JSON_MEDIA)
+
         var lastError: Throwable? = null
         for (attempt in 0..1) {
             val token = clientToken(forceRefresh = attempt > 0)
@@ -1153,6 +1185,24 @@ object QishuiProtocol {
             out.append("[%02d:%02d.%02d]%s\n".format(mins, secs, cs, text))
         }
         return out.toString()
+    }
+
+    /**
+     * Normalize a ByteDance media URL candidate: accepts plain `https://`/`http://` or
+     * Base64-encoded URLs commonly returned inside `video_model.video_list`.
+     */
+    fun decodeMediaUrl(vararg candidates: String?): String? {
+        for (raw in candidates) {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty()) continue
+            if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) return trimmed
+            if (trimmed.startsWith("//")) return "https:$trimmed"
+            val decoded = runCatching { trimmed.decodeBase64()?.utf8()?.trim() }.getOrNull()
+            if (!decoded.isNullOrBlank() && (decoded.startsWith("https://") || decoded.startsWith("http://"))) {
+                return decoded
+            }
+        }
+        return null
     }
 
     private fun der(tag: Int, vararg parts: ByteArray): ByteArray {
