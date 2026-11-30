@@ -257,7 +257,15 @@ fun CloudLibraryScreen(
                     }
                     detail = CloudDetailView(title, sub, tracks)
                 } else {
-                    playList(tracks, 0, title)
+                    appContainer.playbackController.setQueue(
+                        tracks = tracks,
+                        startIndex = 0,
+                        autoPlay = true,
+                        queueTitle = title,
+                        onQueueEndLoader = {
+                            appContainer.qishuiAccount.fetchFeedSongs(mode = mode, first = false, count = 20)
+                        },
+                    )
                     onOpenPlayer()
                 }
             }.onFailure {

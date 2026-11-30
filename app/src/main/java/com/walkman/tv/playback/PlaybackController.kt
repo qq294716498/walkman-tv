@@ -375,8 +375,20 @@ class PlaybackController(
 
     // MARK: - queue control
 
-    fun setQueue(tracks: List<Track>, startIndex: Int = 0, autoPlay: Boolean = true, queueTitle: String? = null) {
+    private var onQueueEndLoader: (suspend () -> List<Track>)? = null
+    private var queueEndLoadJob: Job? = null
+
+    fun setQueue(
+        tracks: List<Track>,
+        startIndex: Int = 0,
+        autoPlay: Boolean = true,
+        queueTitle: String? = null,
+        onQueueEndLoader: (suspend () -> List<Track>)? = null,
+    ) {
         if (tracks.isEmpty()) return
+        queueEndLoadJob?.cancel()
+        queueEndLoadJob = null
+        this.onQueueEndLoader = onQueueEndLoader
         consecutiveFailures = 0 // fresh user-initiated queue — start the failure streak over
         _state.value = _state.value.copy(
             queue = tracks,
@@ -600,6 +612,35 @@ class PlaybackController(
     fun next() {
         val s = _state.value
         if (s.queue.isEmpty()) return
+        val loader = onQueueEndLoader
+        if (!s.shuffle && s.index + 1 >= s.queue.size && loader != null) {
+            if (queueEndLoadJob?.isActive == true) return
+            _state.value = _state.value.copy(
+                resolving = true,
+                warning = "正在获取下一批汽水电台歌曲…",
+                error = null,
+            )
+            queueEndLoadJob = scope.launch {
+                val fresh = runCatching { loader() }.getOrDefault(emptyList())
+                val cur = _state.value
+                // Guard: user switched to another queue while fetching.
+                if (onQueueEndLoader !== loader) return@launch
+                val existingIds = cur.queue.asSequence().map { it.id }.toHashSet()
+                val appended = fresh.filter { it.id !in existingIds }.ifEmpty { fresh }
+                if (appended.isNotEmpty()) {
+                    val startAt = cur.queue.size
+                    _state.value = cur.copy(
+                        queue = cur.queue + appended,
+                        warning = null,
+                    )
+                    playAt(startAt)
+                } else {
+                    _state.value = cur.copy(resolving = false, warning = "暂未获取到更多电台歌曲")
+                    if (cur.repeatMode != RepeatMode.OFF) playAt(0) else player.pause()
+                }
+            }
+            return
+        }
         val nextIdx = when {
             s.shuffle -> if (s.queue.size <= 1) s.index else randomOther(s.index, s.queue.size)
             s.index + 1 < s.queue.size -> s.index + 1
@@ -628,6 +669,9 @@ class PlaybackController(
     fun toggleShuffle() { _state.value = _state.value.copy(shuffle = !_state.value.shuffle) }
 
     fun stop() {
+        queueEndLoadJob?.cancel()
+        queueEndLoadJob = null
+        onQueueEndLoader = null
         player.stop()
         player.clearMediaItems()
         _state.value = PlaybackState()
