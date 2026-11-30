@@ -59,129 +59,6 @@ private const val FOLIA_ENTRY_URL = "https://$FOLIA_ORIGIN_HOST${FOLIA_ASSET_PRE
  * External album cover URLs are proxied through `/__cover__` with `Access-Control-Allow-Origin: *`
  * so WebGL texture uploads never fail CORS on CDNs like QQ Music (`y.gtimg.cn`).
  */
-/**
- * Holds a single warm WebView instance across PlayerScreen open/close cycles so entering
- * the lyric stage never reloads dozens of ES modules or recompiles WebGL shaders.
- */
-private object FoliaWebViewPool {
-    var webView: WebView? = null
-    var pageReady: Boolean = false
-    var jsReady: Boolean = false
-    var lastLyricsIdentity: Int = 0
-    var onReadyCallback: (() -> Unit)? = null
-    var onErrorCallback: ((String) -> Unit)? = null
-
-    @SuppressLint("SetJavaScriptEnabled")
-    fun obtain(
-        context: Context,
-        httpClient: okhttp3.OkHttpClient,
-        mainHandler: Handler,
-    ): WebView {
-        webView?.let { existing ->
-            (existing.parent as? ViewGroup)?.removeView(existing)
-            existing.onResume()
-            existing.resumeTimers()
-            return existing
-        }
-        val appCtx = context.applicationContext
-        val created = WebView(appCtx).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            // IMPORTANT: Do NOT force LAYER_TYPE_HARDWARE here — WebView uses Chromium's
-            // native GPU compositor by default, and forcing an offscreen hardware layer
-            // breaks WebGL canvas compositing (black screen) on many Android TV GPUs.
-            setBackgroundColor(android.graphics.Color.parseColor("#070A12"))
-            isFocusable = false
-            isFocusableInTouchMode = false
-            isClickable = false
-            isLongClickable = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                allowFileAccess = true
-                allowContentAccess = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
-                mediaPlaybackRequiresUserGesture = false
-                useWideViewPort = true
-                loadWithOverviewMode = true
-            }
-            addJavascriptInterface(
-                object {
-                    @JavascriptInterface
-                    fun onReady() {
-                        mainHandler.post {
-                            jsReady = true
-                            onReadyCallback?.invoke()
-                        }
-                    }
-                },
-                "FoliaNative",
-            )
-            webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
-                    if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                        Log.e(TAG, "JS ERROR: ${msg.message()} (${msg.sourceId()}:${msg.lineNumber()})")
-                        mainHandler.post {
-                            if (!msg.message().contains("ReadPixels")) {
-                                onErrorCallback?.invoke(msg.message())
-                            }
-                        }
-                    }
-                    return true
-                }
-            }
-            webViewClient = object : WebViewClient() {
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): WebResourceResponse? {
-                    val uri = request?.url ?: return null
-                    if (uri.host != FOLIA_ORIGIN_HOST) return null
-                    val path = uri.path ?: "${FOLIA_ASSET_PREFIX}tv-stage.html"
-                    if (path == FOLIA_COVER_PROXY_PATH) {
-                        return serveProxiedCover(httpClient, uri.getQueryParameter("url"))
-                    }
-                    return serveFoliaAsset(appCtx, path)
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    pageReady = true
-                    onReadyCallback?.invoke()
-                }
-
-                override fun onReceivedError(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                    error: WebResourceError?,
-                ) {
-                    if (request?.isForMainFrame == true) {
-                        val desc = error?.description?.toString() ?: "load error"
-                        Log.e(TAG, "WebView main frame error: $desc")
-                        mainHandler.post { onErrorCallback?.invoke(desc) }
-                    }
-                }
-            }
-            loadUrl(FOLIA_ENTRY_URL)
-        }
-        webView = created
-        return created
-    }
-
-    fun park(wv: WebView?) {
-        if (wv == null) return
-        runCatching {
-            wv.evaluateJavascript("if(window.__foliaTick){window.__foliaTick(0, false, 0, true);}", null)
-            wv.onPause()
-            (wv.parent as? ViewGroup)?.removeView(wv)
-        }
-    }
-}
-
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun FoliaWebViewStage(
@@ -211,27 +88,19 @@ fun FoliaWebViewStage(
     val controller = appContainer.playbackController
     val httpClient = appContainer.httpClient
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var readyTick by remember { mutableStateOf(if (FoliaWebViewPool.pageReady || FoliaWebViewPool.jsReady) 1 else 0) }
+    var pageReady by remember { mutableStateOf(false) }
+    var jsReady by remember { mutableStateOf(false) }
+    var lastLyricsIdentity by remember { mutableStateOf(0) }
     var stageError by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-
-    DisposableEffect(Unit) {
-        FoliaWebViewPool.onReadyCallback = { readyTick++ }
-        FoliaWebViewPool.onErrorCallback = { msg -> if (stageError == null) stageError = msg }
-        onDispose {
-            FoliaWebViewPool.onReadyCallback = null
-            FoliaWebViewPool.onErrorCallback = null
-            FoliaWebViewPool.park(webViewRef)
-            webViewRef = null
-        }
-    }
 
     val lyricsIdentity = remember(track.id, lyrics) {
         31 * track.id.hashCode() + lyrics.hashCode()
     }
 
     LaunchedEffect(
-        readyTick,
+        pageReady,
+        jsReady,
         webViewRef,
         track.id,
         track.name,
@@ -257,8 +126,8 @@ fun FoliaWebViewStage(
         orbSecondary,
     ) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (!FoliaWebViewPool.pageReady && !FoliaWebViewPool.jsReady) return@LaunchedEffect
-        val includeLyrics = FoliaWebViewPool.lastLyricsIdentity != lyricsIdentity
+        if (!pageReady && !jsReady) return@LaunchedEffect
+        val includeLyrics = lastLyricsIdentity != lyricsIdentity
         val stateJson = buildStateJson(
             track = track,
             lyrics = lyrics,
@@ -281,7 +150,7 @@ fun FoliaWebViewStage(
             orb1 = if (orbPrimary.alpha > 0.05f) orbPrimary else Color(0xFF1E3A8A),
             orb2 = if (orbSecondary.alpha > 0.05f) orbSecondary else Color(0xFF312E81),
         )
-        if (includeLyrics) FoliaWebViewPool.lastLyricsIdentity = lyricsIdentity
+        if (includeLyrics) lastLyricsIdentity = lyricsIdentity
         val safeJson = stateJson
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
@@ -299,9 +168,9 @@ fun FoliaWebViewStage(
     // Smooth low-IPC clock sync: JS advances playback time monotonically in rAF using
     // performance.now() and gently corrects drift, so we only need 500ms calibration (or
     // 120ms when beatReactive audio level is enabled) instead of hammering WebView every 50ms.
-    LaunchedEffect(readyTick, isPlaying, beatReactive, track.id, webViewRef) {
+    LaunchedEffect(pageReady, jsReady, isPlaying, beatReactive, track.id, webViewRef) {
         val wv = webViewRef ?: return@LaunchedEffect
-        if (!FoliaWebViewPool.pageReady && !FoliaWebViewPool.jsReady) return@LaunchedEffect
+        if (!pageReady && !jsReady) return@LaunchedEffect
         var lastSentPos = -1L
         var first = true
         while (true) {
@@ -326,15 +195,109 @@ fun FoliaWebViewStage(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.apply {
+                runCatching {
+                    removeJavascriptInterface("FoliaNative")
+                    stopLoading()
+                    onPause()
+                    clearHistory()
+                    loadUrl("about:blank")
+                    destroy()
+                }
+            }
+            webViewRef = null
+        }
+    }
+
     Box(modifier = modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                FoliaWebViewPool.obtain(ctx, httpClient, mainHandler).also { wv ->
-                    webViewRef = wv
-                    if (FoliaWebViewPool.pageReady || FoliaWebViewPool.jsReady) {
-                        readyTick++
+                // Always create WebView with the Activity context (never applicationContext) and
+                // never detach/re-attach a paused WebGL WebView — on Android TV GPUs, reusing a
+                // detached WebView invalidates the Chromium EGL/WebGL surface (black screen).
+                WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    // IMPORTANT: Do NOT force LAYER_TYPE_HARDWARE here — WebView uses Chromium's
+                    // native GPU compositor by default, and forcing an offscreen hardware layer
+                    // breaks WebGL canvas compositing (black screen) on many Android TV GPUs.
+                    setBackgroundColor(android.graphics.Color.parseColor("#070A12"))
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    isClickable = false
+                    isLongClickable = false
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        allowFileAccess = true
+                        allowContentAccess = true
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                        mediaPlaybackRequiresUserGesture = false
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
                     }
+                    addJavascriptInterface(
+                        object {
+                            @JavascriptInterface
+                            fun onReady() {
+                                mainHandler.post { jsReady = true }
+                            }
+                        },
+                        "FoliaNative",
+                    )
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                            if (msg.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                Log.e(TAG, "JS ERROR: ${msg.message()} (${msg.sourceId()}:${msg.lineNumber()})")
+                                mainHandler.post {
+                                    if (stageError == null && !msg.message().contains("ReadPixels")) {
+                                        stageError = msg.message()
+                                    }
+                                }
+                            }
+                            return true
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val uri = request?.url ?: return null
+                            if (uri.host != FOLIA_ORIGIN_HOST) return null
+                            val path = uri.path ?: "${FOLIA_ASSET_PREFIX}tv-stage.html"
+                            if (path == FOLIA_COVER_PROXY_PATH) {
+                                return serveProxiedCover(httpClient, uri.getQueryParameter("url"))
+                            }
+                            return serveFoliaAsset(ctx, path)
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            pageReady = true
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                val desc = error?.description?.toString() ?: "load error"
+                                Log.e(TAG, "WebView main frame error: $desc")
+                                mainHandler.post { stageError = desc }
+                            }
+                        }
+                    }
+                    webViewRef = this
+                    loadUrl(FOLIA_ENTRY_URL)
                 }
             },
         )

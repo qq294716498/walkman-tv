@@ -85,7 +85,7 @@ class SourceManager(
         val preferred = quality ?: Quality.MASTER
         val tiers = qualityCascade(preferred, track.qualities.toSet(), emptySet())
         val originalScripts = scriptsFor(track.source, "musicUrl")
-        val timedOutScripts = HashSet<String>()
+        val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
 
         var alternativesLoaded = false
         var alternatives: List<Track> = emptyList()
@@ -94,7 +94,7 @@ class SourceManager(
                 alternativesLoaded = true
                 alternatives = runCatching { otherSourceFinder.findMatches(track) }
                     .getOrDefault(emptyList())
-                    .take(5)
+                    .take(8)
             }
             return alternatives
         }
@@ -107,7 +107,7 @@ class SourceManager(
         for (tier in tiers) {
             // 1. Original platform at current tier
             originalScripts.forEachIndexed { scriptIdx, ls ->
-                if (ls.script.id in timedOutScripts) return@forEachIndexed
+                if ((ls.script.id to track.source) in timedOutScriptSources) return@forEachIndexed
                 if (!scriptSupportsTier(ls, track.source, tier)) return@forEachIndexed
                 runCatching { resolveViaScript(track, tier, ls) }
                     .onSuccess { url ->
@@ -120,7 +120,9 @@ class SourceManager(
                     }
                     .onFailure {
                         Log.d(TAG, "script '${ls.script.name}' @${tier.key} failed: ${it.message}")
-                        if (it is JsScriptRuntime.ScriptTimeoutException) timedOutScripts.add(ls.script.id)
+                        if (it is JsScriptRuntime.ScriptTimeoutException) {
+                            timedOutScriptSources.add(ls.script.id to track.source)
+                        }
                     }
             }
 
@@ -129,7 +131,7 @@ class SourceManager(
             for (alt in alts) {
                 val altScripts = scriptsFor(alt.source, "musicUrl")
                 for (altLs in altScripts) {
-                    if (altLs.script.id in timedOutScripts) continue
+                    if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
                     if (!scriptSupportsTier(altLs, alt.source, tier)) continue
                     runCatching { resolveViaScript(alt, tier, altLs) }
                         .onSuccess { url ->
@@ -141,7 +143,9 @@ class SourceManager(
                         }
                         .onFailure {
                             Log.d(TAG, "other-source ${alt.source.key} '${altLs.script.name}' @${tier.key} failed: ${it.message}")
-                            if (it is JsScriptRuntime.ScriptTimeoutException) timedOutScripts.add(altLs.script.id)
+                            if (it is JsScriptRuntime.ScriptTimeoutException) {
+                                timedOutScriptSources.add(altLs.script.id to alt.source)
+                            }
                         }
                 }
             }

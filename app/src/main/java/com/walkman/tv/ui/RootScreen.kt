@@ -2,7 +2,14 @@ package com.walkman.tv.ui
 
 import android.app.Activity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,11 +20,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -147,6 +159,45 @@ fun RootScreen(modifier: Modifier = Modifier) {
         if (showPlayer) {
             androidx.compose.runtime.DisposableEffect(Unit) {
                 onDispose { appContainer.events.postPlayerClosed() }
+            }
+        }
+
+        val playbackNotice by appContainer.playbackController.notice.collectAsState()
+        AnimatedVisibility(
+            visible = playbackNotice != null,
+            enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { -it / 2 },
+            exit = fadeOut(tween(220)) + slideOutVertically(tween(220)) { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 26.dp, start = 24.dp, end = 24.dp),
+        ) {
+            playbackNotice?.let { n ->
+                val accent = if (n.isError) AppColors.Danger else AppColors.Warning
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 640.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xE6101522))
+                        .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(accent),
+                    )
+                    Text(
+                        text = n.message,
+                        color = AppColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
 

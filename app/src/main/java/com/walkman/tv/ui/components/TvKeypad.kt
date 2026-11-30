@@ -33,7 +33,7 @@ fun TvKeypad(
     onAppend: (Char) -> Unit,
     onBackspace: () -> Unit,
     onClear: () -> Unit,
-    onConfirm: () -> Unit,
+    onConfirm: (() -> Unit)? = null,
     confirmLabel: String = "完成",
     modifier: Modifier = Modifier,
 ) {
@@ -62,9 +62,12 @@ fun TvKeypad(
         }
         Spacer(Modifier.size(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            KeyButton("删除", wide = true) { onBackspace() }
-            KeyButton("清空", wide = true) { onClear() }
-            KeyButton(confirmLabel, wide = true, primary = true) { onConfirm() }
+            val ctrlWidth = if (onConfirm != null) 92.dp else 139.dp
+            KeyButton("删除", widthDp = ctrlWidth) { onBackspace() }
+            KeyButton("清空", widthDp = ctrlWidth) { onClear() }
+            if (onConfirm != null) {
+                KeyButton(confirmLabel, widthDp = ctrlWidth, primary = true) { onConfirm() }
+            }
         }
     }
 }
@@ -72,13 +75,13 @@ fun TvKeypad(
 @Composable
 private fun KeyButton(
     label: String,
-    wide: Boolean = false,
+    widthDp: androidx.compose.ui.unit.Dp = 44.dp,
     primary: Boolean = false,
     focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
-    // Letter/digit key = 44 wide, wide key = 92 (matches 2 letter slots + a gap).
-    // Letter row total: 6*44 + 5*4 = 284dp. Control row: 3*92 + 2*6 = 288dp ≈ 284dp.
+    // Letter/digit key = 44 wide. Letter row total: 6*44 + 5*4 = 284dp.
+    // Control row: 3*92 + 2*6 = 288dp or 2*139 + 6 = 284dp.
     TvPill(
         onClick = onClick,
         selected = primary,
@@ -86,7 +89,7 @@ private fun KeyButton(
         contentPadding = PaddingValues(0.dp),
     ) {
         Box(
-            modifier = Modifier.size(width = if (wide) 92.dp else 44.dp, height = 38.dp),
+            modifier = Modifier.size(width = widthDp, height = 38.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(

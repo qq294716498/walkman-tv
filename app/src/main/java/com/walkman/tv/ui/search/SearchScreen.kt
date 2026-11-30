@@ -71,38 +71,40 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
         hotColumns = runCatching { appContainer.hotSearch.fetchAll() }.getOrDefault(emptyList())
     }
 
-    fun runSearch() {
-        if (query.isBlank()) return
-        scope.launch {
-            loading = true
-            searched = true
-            val f = filter
-            val q = query
-            // Record into history before kicking off the request so it shows up on the next
-            // empty-query render even if the result list ends up empty.
-            appContainer.searchHistoryStore.record(q)
-            val pair = runCatching {
-                coroutineScope {
-                    val tracksJob = async {
-                        if (f == null) appContainer.catalogs.searchAll(q)
-                        else appContainer.catalogs.search(f, q)
-                    }
-                    val songlistsJob = async {
-                        if (f == null) appContainer.songlists.searchAll(q)
-                        else appContainer.songlists.serviceFor(f)?.search(q, 1) ?: emptyList()
-                    }
-                    tracksJob.await() to songlistsJob.await()
-                }
-            }.getOrDefault(emptyList<Track>() to emptyList<SonglistInfo>())
-            tracks = pair.first
-            songlists = pair.second
+    // Auto-search reactively whenever the query string or platform filter changes.
+    // Cancels any in-flight search automatically if the user keeps typing.
+    LaunchedEffect(query, filter) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            tracks = emptyList()
+            songlists = emptyList()
             loading = false
+            searched = false
+            return@LaunchedEffect
         }
-    }
-
-    // Re-run search when the platform filter changes (only after the first manual search).
-    LaunchedEffect(filter) {
-        if (searched) runSearch()
+        loading = true
+        searched = true
+        kotlinx.coroutines.delay(250)
+        val f = filter
+        val pair = runCatching {
+            coroutineScope {
+                val tracksJob = async {
+                    if (f == null) appContainer.catalogs.searchAll(q)
+                    else appContainer.catalogs.search(f, q)
+                }
+                val songlistsJob = async {
+                    if (f == null) appContainer.songlists.searchAll(q)
+                    else appContainer.songlists.serviceFor(f)?.search(q, 1) ?: emptyList()
+                }
+                tracksJob.await() to songlistsJob.await()
+            }
+        }.getOrDefault(emptyList<Track>() to emptyList<SonglistInfo>())
+        tracks = pair.first
+        songlists = pair.second
+        loading = false
+        // Record settled queries into search history without polluting it with every single-letter prefix.
+        kotlinx.coroutines.delay(1_200)
+        appContainer.searchHistoryStore.record(q)
     }
 
     // Phone-to-TV: incoming search keywords from the QR-served form.
@@ -110,7 +112,6 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
         appContainer.events.qrSearchKeyword.collect { k ->
             query = k
             showQr = false
-            runSearch()
         }
     }
 
@@ -123,7 +124,6 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
                 // Spacer(Modifier.width(8.dp))
                 // VoiceSearchButton { recognized ->
                 //     query = recognized
-                //     runSearch()
                 // }
                 Spacer(Modifier.width(8.dp))
                 TvPill(
@@ -139,8 +139,7 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
                 onAppend = { ch -> query += ch },
                 onBackspace = { if (query.isNotEmpty()) query = query.dropLast(1) },
                 onClear = { query = "" },
-                onConfirm = { runSearch() },
-                confirmLabel = "搜索",
+                onConfirm = null,
             )
         }
 
@@ -155,14 +154,8 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
                 tracks = tracks,
                 hotColumns = hotColumns,
                 onOpenPlayer = onOpenPlayer,
-                onPickHistory = { kw ->
-                    query = kw
-                    runSearch()
-                },
-                onPickHot = { kw ->
-                    query = kw
-                    runSearch()
-                },
+                onPickHistory = { kw -> query = kw },
+                onPickHot = { kw -> query = kw },
                 onPickSonglist = { info ->
                     scope.launch {
                         val svc = appContainer.songlists.serviceFor(info.source) ?: return@launch

@@ -152,7 +152,7 @@ class PlaybackController(
 
         /** Stop auto-skipping once this many tracks fail back-to-back (a whole playlist of dead
          *  links shouldn't spin forever). */
-        const val MAX_CONSECUTIVE_FAILURES = 3
+        const val MAX_CONSECUTIVE_FAILURES = 5
 
         /**
          * Build the ExoPlayer with settings tuned for music playback on Android TV:
@@ -251,11 +251,29 @@ class PlaybackController(
     private var serviceStarted = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    data class PlaybackNotice(val id: Long, val message: String, val isError: Boolean = false)
+
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
 
     private val _lyrics = MutableStateFlow<List<LyricLine>>(emptyList())
     val lyrics: StateFlow<List<LyricLine>> = _lyrics.asStateFlow()
+
+    /** Transient toast/banner notices (e.g. auto-skip on unplayable tracks) that survive playAt(). */
+    private val _notice = MutableStateFlow<PlaybackNotice?>(null)
+    val notice: StateFlow<PlaybackNotice?> = _notice.asStateFlow()
+    private var noticeJob: Job? = null
+    private var noticeSeq: Long = 0L
+
+    private fun postNotice(message: String, isError: Boolean = false, durationMs: Long = 3_500L) {
+        val item = PlaybackNotice(++noticeSeq, message, isError)
+        _notice.value = item
+        noticeJob?.cancel()
+        noticeJob = scope.launch {
+            delay(durationMs)
+            if (_notice.value?.id == item.id) _notice.value = null
+        }
+    }
 
     /** Set by the app to record played tracks into history. */
     var onTrackStarted: ((Track) -> Unit)? = null
@@ -547,22 +565,38 @@ class PlaybackController(
         // track actually goes silent.
         runCatching { player.stop() }
         networkRetryCount = 0
+        val s = _state.value
+        val failedTrack = s.currentTrack
+        val trackLabel = failedTrack?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { "「$it」" } ?: "当前歌曲"
+
+        // If there's only 1 track in the queue and no radio loader to fetch more, don't spin on it.
+        if (s.queue.size <= 1 && onQueueEndLoader == null) {
+            consecutiveFailures = 0
+            val msg = "$trackLabel 无法播放（$reason）"
+            _state.value = s.copy(error = msg, resolving = false, warning = null)
+            postNotice(msg, isError = true, durationMs = 4_000L)
+            return
+        }
+
         consecutiveFailures++
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             consecutiveFailures = 0
-            _state.value = _state.value.copy(
-                error = "连续 $MAX_CONSECUTIVE_FAILURES 首播放失败，已停止（$reason）",
+            val msg = "连续 $MAX_CONSECUTIVE_FAILURES 首无法播放，已停止（$reason）"
+            _state.value = s.copy(
+                error = msg,
                 resolving = false,
                 warning = null,
             )
+            postNotice("连续 $MAX_CONSECUTIVE_FAILURES 首无法播放，已暂停", isError = true, durationMs = 4_500L)
             return
         }
-        _state.value = _state.value.copy(
-            warning = "播放失败，自动播放下一首（$reason）",
+        _state.value = s.copy(
+            warning = "$trackLabel 无法播放，已自动跳过",
             resolving = false,
             error = null,
         )
-        val failedId = _state.value.currentTrack?.id
+        postNotice("$trackLabel 无法播放，已自动跳过，进入下一首", isError = false, durationMs = 3_500L)
+        val failedId = failedTrack?.id
         scope.launch {
             delay(400)
             // Only auto-advance if we're still parked on the track that failed (the user may
