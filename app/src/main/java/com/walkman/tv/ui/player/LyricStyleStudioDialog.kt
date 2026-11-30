@@ -84,7 +84,6 @@ fun LyricStyleStudioDialog(
     onRemixAiPalette: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val foliaOn = settings.foliaWebViewEnabled
     var activeTab by remember { mutableStateOf(StudioTab.TEMPLATES) }
     val initialFocus = remember { FocusRequester() }
 
@@ -99,18 +98,6 @@ fun LyricStyleStudioDialog(
     ) {
         val panelBg = Color(0xEB0B101C)
         val panelBorder = Color.White.copy(alpha = 0.14f)
-
-        if (!foliaOn) {
-            CompactLyricStyleDialog(
-                settings = settings,
-                panelBg = panelBg,
-                panelBorder = panelBorder,
-                initialFocus = initialFocus,
-                onUpdateSettings = onUpdateSettings,
-                onDismiss = onDismiss,
-            )
-            return@Dialog
-        }
 
         Column(
             modifier = Modifier

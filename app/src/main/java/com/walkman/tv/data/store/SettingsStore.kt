@@ -172,9 +172,9 @@ data class Settings(
     /** AI / Smart ambient theme: dynamically adapts player backdrop, waveform, and lyric glow
      *  to each song's cover palette and lyric mood. */
     val aiThemeEnabled: Boolean = true,
-    /** Experimental Plan B: WebView WebGL/Canvas GPU lyric stage reproducing all 18 Folia templates.
-     *  Off by default; requires explicit opt-in from Settings due to high GPU/RAM requirements. */
-    val foliaWebViewEnabled: Boolean = false,
+    /** Deprecated gate kept for settings JSON compatibility; Folia templates are now selectable
+     *  directly from the player's lyric style studio without toggling a Settings switch. */
+    val foliaWebViewEnabled: Boolean = true,
     val foliaTemplate: FoliaTemplate = FoliaTemplate.FUME,
     val foliaRandomTemplate: Boolean = false,
     val foliaBackground: FoliaBackground = FoliaBackground.LATENT,

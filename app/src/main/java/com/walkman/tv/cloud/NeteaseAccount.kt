@@ -192,12 +192,111 @@ class NeteaseAccount(private val context: Context, private val http: CatalogHttp
         mutableState.value = snapshot()
     }
 
-    suspend fun daily(): List<Track> =
-        tracks(api("/api/v3/discovery/recommend/songs")
-            .optJSONObject("data")?.optJSONArray("dailySongs"))
+    suspend fun daily(): List<Track> {
+        val data = runCatching {
+            post("/weapi/v3/discovery/recommend/songs", JSONObject()).optJSONObject("data")
+        }.getOrNull()
+            ?: api("/api/v3/discovery/recommend/songs").optJSONObject("data")
+        return tracks(data?.optJSONArray("dailySongs"))
+    }
 
     suspend fun fm(): List<Track> =
         tracks(post("/weapi/v1/radio/get", JSONObject()).optJSONArray("data"))
+
+    suspend fun privateRadar(): List<Track> {
+        // Official NetEase 私人雷达 personalized playlist (3136952023); falls back to first
+        // recommended playlist containing "雷达" if needed.
+        val direct = runCatching { playlistTracks("3136952023") }.getOrDefault(emptyList())
+        if (direct.isNotEmpty()) return direct
+        val radar = recommendedPlaylists().firstOrNull { it.name.contains("雷达") } ?: return emptyList()
+        return playlistTracks(radar.id)
+    }
+
+    suspend fun cloudSongs(limit: Int = 100): List<Track> {
+        val response = post(
+            "/weapi/v1/cloud/get",
+            JSONObject().put("limit", limit).put("offset", 0),
+        )
+        val array = response.optJSONArray("data") ?: return emptyList()
+        val songs = JSONArray()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val simple = item.optJSONObject("simpleSong")
+            if (simple != null && simple.optLong("id", 0L) > 0L) {
+                songs.put(simple)
+            } else {
+                val id = item.optLong("songId", 0L)
+                if (id > 0L) {
+                    songs.put(
+                        JSONObject()
+                            .put("id", id)
+                            .put("name", item.optString("songName").ifBlank { item.optString("fileName", "云盘歌曲") })
+                            .put("ar", JSONArray().put(JSONObject().put("name", item.optString("artist").ifBlank { "未知歌手" })))
+                            .put("al", JSONObject().put("name", item.optString("album"))),
+                    )
+                }
+            }
+        }
+        return tracks(songs)
+    }
+
+    suspend fun recentSongs(limit: Int = 100): List<Track> {
+        val response = post(
+            "/weapi/play-record/song/list",
+            JSONObject().put("limit", limit),
+        )
+        val list = response.optJSONObject("data")?.optJSONArray("list") ?: return emptyList()
+        val songs = JSONArray()
+        for (i in 0 until list.length()) {
+            list.optJSONObject(i)?.optJSONObject("data")?.let(songs::put)
+        }
+        return tracks(songs)
+    }
+
+    suspend fun podcastPrograms(limit: Int = 30): List<Track> {
+        // 1. Subscribed podcasts -> pull latest programs from each subscribed radio.
+        val subResp = runCatching {
+            post(
+                "/weapi/djradio/get/subed",
+                JSONObject().put("limit", 10).put("offset", 0).put("total", true),
+            )
+        }.getOrNull()
+        val radios = subResp?.optJSONArray("djRadios")
+        val collected = mutableListOf<Track>()
+        if (radios != null && radios.length() > 0) {
+            for (i in 0 until minOf(radios.length(), 5)) {
+                val radio = radios.optJSONObject(i) ?: continue
+                val rid = radio.optLong("id", 0L)
+                if (rid <= 0L) continue
+                val progResp = runCatching {
+                    post(
+                        "/weapi/dj/program/byradio",
+                        JSONObject()
+                            .put("radioId", rid)
+                            .put("limit", (limit / minOf(radios.length(), 5)).coerceAtLeast(10))
+                            .put("offset", 0)
+                            .put("asc", false),
+                    )
+                }.getOrNull()
+                val programs = progResp?.optJSONArray("programs") ?: continue
+                val songs = JSONArray()
+                for (j in 0 until programs.length()) {
+                    programs.optJSONObject(j)?.optJSONObject("mainSong")?.let(songs::put)
+                }
+                collected += tracks(songs)
+            }
+        }
+        if (collected.isNotEmpty()) return collected.distinctBy { it.id }
+
+        // 2. Fallback: personalized recommended podcast programs if user has no subscriptions.
+        val recResp = post("/weapi/personalized/djprogram", JSONObject())
+        val result = recResp.optJSONArray("result") ?: return emptyList()
+        val songs = JSONArray()
+        for (i in 0 until result.length()) {
+            result.optJSONObject(i)?.optJSONObject("program")?.optJSONObject("mainSong")?.let(songs::put)
+        }
+        return tracks(songs)
+    }
 
     data class AccountPlaylist(val info: SonglistInfo, val subscribed: Boolean)
 
@@ -249,8 +348,12 @@ class NeteaseAccount(private val context: Context, private val http: CatalogHttp
         val seed = sourceTracks?.optJSONObject(0)?.optLong("id") ?: 0L
         if (seed <= 0L) return emptyList()
         val intelligence = post("/weapi/playmode/intelligence/list",
-            JSONObject().put("songId", seed).put("playlistId", liked.id)
-                .put("startMusicId", seed).put("count", 30))
+            JSONObject()
+                .put("songId", seed)
+                .put("type", "fromPlayOne")
+                .put("playlistId", liked.id)
+                .put("startMusicId", seed)
+                .put("count", 30))
         val data = intelligence.optJSONArray("data") ?: return emptyList()
         val songs = JSONArray()
         for (i in 0 until data.length()) data.optJSONObject(i)?.optJSONObject("songInfo")?.let { songs.put(it) }

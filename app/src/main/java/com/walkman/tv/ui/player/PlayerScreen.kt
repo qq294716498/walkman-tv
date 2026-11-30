@@ -170,7 +170,7 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
   // 播放控件自动隐藏：空闲 5 秒隐藏进度条 + 控制栏。隐藏后 Compose 内没有焦点，按键只会落到
   // Activity，所以在 Activity.dispatchKeyEvent 层拦截：方向键 / 确认键只负责唤出控件（吞掉该次
   // 按键，避免确认键误触暂停）；返回、菜单、媒体键照常放行。
-  val isFoliaWebViewActive = settings.foliaWebViewEnabled &&
+  val isFoliaWebViewActive =
     effectiveLyricStyle == com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW
   var controlsVisible by remember { mutableStateOf(true) }
   var idleTick by remember { mutableStateOf(0) }

@@ -272,38 +272,11 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                     }
                 }
             }
-        }
-
-        Section("Folia 渲染引擎（实验性 · 方案 B）") {
-            androidx.compose.foundation.layout.Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(AppColors.Warning.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            ) {
-                Text(
-                    text = "⚠ 性能要求极高：开启后将启用 WebView + WebGL / Canvas 3D 动态歌词舞台引擎，对电视/盒子 GPU 与内存要求极高，低配设备可能掉帧或发热。开启后请前往播放页点击「歌词样式」自由选择全部 18 款模板、动态背景与 AI 主题特效。",
-                    color = AppColors.Warning,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                )
-            }
-            Spacer(Modifier.height(6.dp))
-            ToggleRow("开启 Folia WebView 舞台引擎（需高性能设备）", settings.foliaWebViewEnabled) {
-                scope.launch {
-                    appContainer.settingsStore.update { s ->
-                        val nextEnabled = !s.foliaWebViewEnabled
-                        val nextStyle = when {
-                            !nextEnabled && s.lyricStyle == com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW ->
-                                com.walkman.tv.data.store.LyricStyle.APPLE
-                            nextEnabled -> com.walkman.tv.data.store.LyricStyle.FOLIA_WEBVIEW
-                            else -> s.lyricStyle
-                        }
-                        s.copy(foliaWebViewEnabled = nextEnabled, lyricStyle = nextStyle)
-                    }
-                }
-            }
+            Text(
+                "更多动态舞台模板（18 款 Folia 样式与随机模式）可在播放页点击「歌词样式」直接选择",
+                color = AppColors.TextMuted,
+                fontSize = 11.sp,
+            )
         }
 
         Section("主题颜色") {

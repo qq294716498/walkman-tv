@@ -280,9 +280,17 @@ fun CloudLibraryScreen(
         scope.launch {
             loadingDetail = true
             runCatching {
-                val tracks = if (kind == "私人 FM") appContainer.neteaseAccount.fm()
-                else appContainer.neteaseAccount.heart()
-                if (tracks.isEmpty()) throw IllegalStateException("当前账号没有返回可播放歌曲")
+                val tracks = when (kind) {
+                    "每日推荐" -> appContainer.neteaseAccount.daily()
+                    "私人雷达" -> appContainer.neteaseAccount.privateRadar()
+                    "云盘" -> appContainer.neteaseAccount.cloudSongs()
+                    "播客" -> appContainer.neteaseAccount.podcastPrograms()
+                    "私人 FM" -> appContainer.neteaseAccount.fm()
+                    "心动模式" -> appContainer.neteaseAccount.heart()
+                    "最近播放" -> appContainer.neteaseAccount.recentSongs()
+                    else -> appContainer.neteaseAccount.heart()
+                }
+                if (tracks.isEmpty()) throw IllegalStateException("「$kind」暂无返回可播放歌曲")
                 detail = CloudDetailView(kind, "网易云音乐 · ${netease.nickname}", tracks)
             }.onFailure { accountError = it.message ?: "加载失败，请稍后再试" }
             loadingDetail = false
@@ -497,12 +505,43 @@ fun CloudLibraryScreen(
                     }
                 }
 
-                // 3. 网易云为你推荐歌单（放在账号歌单之后，保持汽水电台与歌单在最前面）
+                // 3. 网易云专属功能与为你推荐（放在账号歌单之后，保持汽水电台与歌单在最前面）
                 if (netease.connected &&
                     (cloudFilter == CloudFilter.All ||
                         cloudFilter == CloudFilter.Netease ||
                         cloudFilter == CloudFilter.NeteaseFavorites)
                 ) {
+                    item(key = "netease_features") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "网易云功能",
+                                color = AppColors.TextMuted,
+                                fontSize = 12.sp,
+                            )
+                            LazyRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                val features = listOf(
+                                    "每日推荐",
+                                    "私人雷达",
+                                    "私人 FM",
+                                    "心动模式",
+                                    "云盘",
+                                    "播客",
+                                    "最近播放",
+                                )
+                                items(features, key = { it }) { label ->
+                                    TvPill(
+                                        onClick = { openNeteaseMusic(label) },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                    ) {
+                                        Text(label, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     item {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
