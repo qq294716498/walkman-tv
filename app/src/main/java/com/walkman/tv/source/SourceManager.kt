@@ -220,6 +220,94 @@ class SourceManager(
         return out
     }
 
+    /**
+     * Background quality upgrade lookup: called after playback has already started at a downgraded
+     * [currentQuality] (< [preferred]). Searches other platforms for a track with the **same title**
+     * (and compatible duration so seeking to the current position stays aligned) and resolves only
+     * quality tiers strictly higher than [currentQuality].
+     */
+    suspend fun findHigherQualityUpgrade(
+        track: Track,
+        preferred: Quality,
+        currentQuality: Quality,
+        excludeSource: SourceID? = null,
+    ): ResolvedTrack? {
+        val currentRank = Quality.rank(currentQuality)
+        val preferredRank = Quality.rank(preferred)
+        if (currentRank <= preferredRank) return null
+
+        val alternatives = runCatching { otherSourceFinder.findMatches(track) }
+            .getOrDefault(emptyList())
+            .filter { cand ->
+                cand.source != track.source &&
+                    cand.source != excludeSource &&
+                    isUpgradeCandidateCompatible(track, cand)
+            }
+            .take(4)
+
+        if (alternatives.isEmpty()) return null
+
+        val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
+        for (alt in alternatives) {
+            val altScripts = scriptsFor(alt.source, "musicUrl")
+            for (altLs in altScripts) {
+                if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
+                val scriptQs = altLs.capabilities.sources[alt.source]?.qualities?.toSet() ?: emptySet()
+                val higherTiers = compactProbeTiers(preferred, alt.qualities.toSet(), scriptQs)
+                    .filter { Quality.rank(it) < currentRank }
+                for (tier in higherTiers) {
+                    if ((altLs.script.id to alt.source) in timedOutScriptSources) break
+                    runCatching { resolveViaScript(alt, tier, altLs) }
+                        .onSuccess { url ->
+                            return ResolvedTrack(
+                                url = url,
+                                origin = ResolveOrigin.OtherSource(alt.source),
+                                quality = tier,
+                                warning = null,
+                            )
+                        }
+                        .onFailure {
+                            Log.d(TAG, "upgrade ${alt.source.key} '${altLs.script.name}' @${tier.key} failed: ${it.message}")
+                            if (it is JsScriptRuntime.ScriptTimeoutException) {
+                                timedOutScriptSources.add(altLs.script.id to alt.source)
+                            }
+                        }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isUpgradeCandidateCompatible(target: Track, candidate: Track): Boolean {
+        val tNorm = normalizeTitleForUpgrade(target.name)
+        val cNorm = normalizeTitleForUpgrade(candidate.name)
+        if (tNorm.isEmpty() || cNorm.isEmpty() || tNorm != cNorm) return false
+
+        val tSingers = normalizeSingersForUpgrade(target.singer)
+        val cSingers = normalizeSingersForUpgrade(candidate.singer)
+        if (tSingers.isEmpty() || cSingers.isEmpty() || tSingers != cSingers) return false
+
+        val tDur = target.duration ?: 0
+        val cDur = candidate.duration ?: 0
+        if (tDur > 0 && cDur > 0 && kotlin.math.abs(tDur - cDur) > 8) return false
+        return true
+    }
+
+    private fun normalizeTitleForUpgrade(raw: String): String {
+        val noSuffix = raw.trim().replace(Regex("""\s*([(\[（【][^)\]）】]*[)\]）】]|\s+-\s+.+)$"""), "")
+        return noSuffix.replace(Regex("[\\s'.,，&\"、()（）`~\\-<>|/\\[\\]!！?？·•]"), "").lowercase()
+    }
+
+    private fun normalizeSingersForUpgrade(raw: String): Set<String> {
+        val unknown = setOf("", "未知歌手", "未知", "unknown", "various artists", "群星")
+        return raw.split(Regex("[、&;；/,，|]"))
+            .map { it.trim() }
+            .filter { it.lowercase() !in unknown }
+            .map { it.replace(Regex("[\\s'.,，&\"、()（）`~\\-<>|/\\[\\]!！?？·•]"), "").lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+    }
+
     private suspend fun resolveViaScript(track: Track, quality: Quality, ls: LoadedScript): String {
         val rawKey = ls.runtime.rawSourceKey(track.source)
         val info = JSONObject()

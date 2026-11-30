@@ -27,6 +27,8 @@ import java.io.InputStream
  */
 class AudioSpecProbe(private val http: OkHttpClient) {
 
+    data class VerifyResult(val playable: Boolean, val spec: AudioSpec?)
+
     suspend fun probe(url: String): AudioSpec? = withContext(Dispatchers.IO) {
         runCatching {
             val bytes = if (url.startsWith("http")) fetchRemote(url, 65_536) else readLocal(url, 65_536)
@@ -34,6 +36,41 @@ class AudioSpecProbe(private val http: OkHttpClient) {
             parse(bytes, url)
         }.onFailure { Log.d(TAG, "probe failed for $url: ${it.message}") }
             .getOrNull()
+    }
+
+    /**
+     * Verify that a remote audio URL returns a real audio payload (HTTP 2xx, non-HTML/JSON error
+     * body, >= 512 bytes) while warming up the connection and extracting [AudioSpec] in one shot.
+     */
+    suspend fun verifyPlayableAndProbe(url: String): VerifyResult = withContext(Dispatchers.IO) {
+        if (!url.startsWith("http")) {
+            val spec = probe(url)
+            return@withContext VerifyResult(playable = true, spec = spec)
+        }
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .header("Range", "bytes=0-65535")
+                .build()
+            val client = http.newBuilder()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use VerifyResult(false, null)
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) {
+                    return@use VerifyResult(false, null)
+                }
+                val source = resp.body?.byteStream() ?: return@use VerifyResult(false, null)
+                val bytes = readUpTo(source, 65_536)
+                if (bytes.size < 512) return@use VerifyResult(false, null)
+                val spec = runCatching { parse(bytes, url) }.getOrNull()
+                VerifyResult(true, spec)
+            }
+        }.onFailure { Log.d(TAG, "verifyPlayableAndProbe failed for $url: ${it.message}") }
+            .getOrDefault(VerifyResult(false, null))
     }
 
     // MARK: - Bytes -------------------------------------------------------------------------

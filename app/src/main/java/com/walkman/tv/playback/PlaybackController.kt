@@ -281,6 +281,7 @@ class PlaybackController(
     var preferredQuality: Quality = Quality.MASTER
 
     private var resolveJob: Job? = null
+    private var qualityUpgradeJob: Job? = null
 
     init {
         player.addListener(object : Player.Listener {
@@ -470,6 +471,8 @@ class PlaybackController(
         // Guarded to fresh attempts so a quality-cascade retry of the same track doesn't refetch.
         if (qualityCap == null) loadLyrics(track)
         resolveJob?.cancel()
+        qualityUpgradeJob?.cancel()
+        qualityUpgradeJob = null
         resolveJob = scope.launch {
             // Local fast-path: downloaded tracks + SAF-imported tracks skip the online cascade.
             // localUrlResolver is set up at AppContainer init time.
@@ -486,7 +489,7 @@ class PlaybackController(
             } else {
                 runCatching { sources.resolveMusicURL(track, effectivePreferred) }
             }
-            runCatching { playResolvedOrFail(track, resolved, resumePositionMs) }
+            runCatching { playResolvedOrFail(track, resolved, resumePositionMs, preferredQuality) }
                 .onFailure { e ->
                     android.util.Log.e("PlaybackController", "playAt crashed", e)
                     failAndAdvance(e.message ?: e::class.simpleName ?: "播放出错")
@@ -494,19 +497,14 @@ class PlaybackController(
         }
     }
 
-    private fun playResolvedOrFail(track: Track, resolved: Result<ResolvedTrack>, resumePositionMs: Long = 0L) {
+    private fun playResolvedOrFail(
+        track: Track,
+        resolved: Result<ResolvedTrack>,
+        resumePositionMs: Long = 0L,
+        targetQualityForUpgrade: Quality = preferredQuality,
+    ) {
         resolved.onSuccess { r ->
-                val item = MediaItem.Builder()
-                    .setUri(r.url)
-                    .setMediaMetadata(
-                        MediaMetadata.Builder()
-                            .setTitle(track.name)
-                            .setArtist(track.singer)
-                            .setAlbumTitle(track.albumName)
-                            .apply { track.picURL?.let { setArtworkUri(android.net.Uri.parse(it)) } }
-                            .build(),
-                    )
-                    .build()
+                val item = buildMediaItem(track, r.url)
                 // Remember the tier so onPlayerError can re-cascade from one tier below if
                 // ExoPlayer rejects the file format.
                 lastAttemptedQuality = r.quality
@@ -547,11 +545,84 @@ class PlaybackController(
                     quality = r.quality,
                 )
                 onTrackStarted?.invoke(track)
+                // If playback had to downgrade below preferred quality, keep playing immediately
+                // while silently searching other platforms for a higher-quality same-title stream
+                // and switching seamlessly at the current playback timestamp.
+                if (r.origin != ResolveOrigin.LocalFile && Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)) {
+                    scheduleBackgroundQualityUpgrade(track, targetQualityForUpgrade, r)
+                }
                 // (lyrics already loaded in playAt when the track switched)
             }.onFailure { e ->
                 // Couldn't get a play URL for this track — auto-skip (or stop after too many).
                 failAndAdvance(e.message ?: "无法播放")
             }
+    }
+
+    private fun buildMediaItem(track: Track, url: String): MediaItem =
+        MediaItem.Builder()
+            .setUri(url)
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.name)
+                    .setArtist(track.singer)
+                    .setAlbumTitle(track.albumName)
+                    .apply { track.picURL?.let { setArtworkUri(android.net.Uri.parse(it)) } }
+                    .build(),
+            )
+            .build()
+
+    private fun scheduleBackgroundQualityUpgrade(
+        track: Track,
+        targetQuality: Quality,
+        currentResolved: ResolvedTrack,
+    ) {
+        qualityUpgradeJob?.cancel()
+        qualityUpgradeJob = scope.launch {
+            // Let the downgraded stream start smoothly first.
+            delay(600)
+            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+
+            val excludeSource = (currentResolved.origin as? ResolveOrigin.OtherSource)?.source
+            val upgrade = runCatching {
+                sources.findHigherQualityUpgrade(
+                    track = track,
+                    preferred = targetQuality,
+                    currentQuality = currentResolved.quality,
+                    excludeSource = excludeSource,
+                )
+            }.getOrNull() ?: return@launch
+
+            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+
+            // Pre-verify the higher-quality URL is genuinely playable and warm up the connection
+            // + extract its AudioSpec before touching the active ExoPlayer instance.
+            val verify = audioSpecProbe?.verifyPlayableAndProbe(upgrade.url)
+            if (verify != null && !verify.playable) return@launch
+
+            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+
+            val resumePos = player.currentPosition.coerceAtLeast(0L)
+            val wasPlaying = player.playWhenReady
+            val upgradeItem = buildMediaItem(track, upgrade.url)
+            lastAttemptedQuality = upgrade.quality
+            networkRetryCount = 0
+            probingUrl = upgrade.url
+            probeJob?.cancel()
+            _audioSpec.value = verify?.spec
+            player.setMediaItem(upgradeItem, resumePos)
+            player.prepare()
+            player.playWhenReady = wasPlaying
+            _state.value = _state.value.copy(
+                originLabel = upgrade.origin.label,
+                quality = upgrade.quality,
+                warning = null,
+            )
+            postNotice(
+                "已无缝切换至 ${upgrade.origin.label} · ${upgrade.quality.displayName}",
+                isError = false,
+                durationMs = 3_000L,
+            )
+        }
     }
 
     /**
@@ -703,6 +774,9 @@ class PlaybackController(
     fun toggleShuffle() { _state.value = _state.value.copy(shuffle = !_state.value.shuffle) }
 
     fun stop() {
+        resolveJob?.cancel()
+        qualityUpgradeJob?.cancel()
+        qualityUpgradeJob = null
         queueEndLoadJob?.cancel()
         queueEndLoadJob = null
         onQueueEndLoader = null
@@ -717,6 +791,8 @@ class PlaybackController(
     /** Play an MV video url on the same player (UI attaches a PlayerView for output). */
     fun playMvUrl(url: String) {
         resolveJob?.cancel()
+        qualityUpgradeJob?.cancel()
+        qualityUpgradeJob = null
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.playWhenReady = true
@@ -778,6 +854,7 @@ class PlaybackController(
 
     fun release() {
         resolveJob?.cancel()
+        qualityUpgradeJob?.cancel()
         player.release()
     }
 

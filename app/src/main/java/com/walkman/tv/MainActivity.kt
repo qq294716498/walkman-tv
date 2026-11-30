@@ -1,5 +1,6 @@
 package com.walkman.tv
 
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -17,6 +18,7 @@ import com.walkman.tv.ui.theme.WalkmanTvTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        applyPreferredRefreshRate()
         setContent {
             WalkmanTvTheme {
                 // Keep the TV screen awake while audio/video is playing.
@@ -55,5 +57,26 @@ class MainActivity : ComponentActivity() {
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    /**
+     * Request the display's native refresh rate (>= 60Hz) so Android TV never throttles
+     * Compose animations or Folia's requestAnimationFrame down to 24/30Hz.
+     */
+    private fun applyPreferredRefreshRate() {
+        runCatching {
+            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
+            val currentMode = disp?.mode
+            val sameResModes = disp?.supportedModes?.filter {
+                currentMode == null || (it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight)
+            }.orEmpty()
+            val targetHz = sameResModes.maxOfOrNull { it.refreshRate }
+                ?.takeIf { it >= 59f }
+                ?: disp?.refreshRate?.coerceAtLeast(60f)
+                ?: 60f
+            val lp = window.attributes
+            lp.preferredRefreshRate = targetHz
+            window.attributes = lp
+        }
     }
 }
