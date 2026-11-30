@@ -74,41 +74,27 @@ class SourceManager(
         scriptsFor(source, action).firstOrNull()
 
     /**
-     * Resolve a play URL with **tier-first across platforms**:
-     * 1. Try [preferred] quality on the original platform's scripts.
-     * 2. If unavailable, search other platforms (same title + same singer via [OtherSourceFinder])
-     *    and try the **exact same [tier]** before downgrading quality.
-     * 3. Only if no platform can provide [tier], step down one quality tier and repeat.
-     * 4. Built-in direct fallback if all scripts fail and [fallbackEnabled] is true.
+     * Resolve a play URL with minimal upstream script requests (avoids triggering rate limits on
+     * third-party LX source servers):
+     * 1. Original platform's user scripts along a compacted quality ladder.
+     * 2. For Qishui (`qs`), try plaintext direct audio before cross-platform script fallback when
+     *    no `qs` script succeeded (uses 0 user-source quota).
+     * 3. Cross-platform candidates (at most 1 best match per platform, max 4) respecting each
+     *    candidate's declared `qualities` so 128k/320k tracks don't waste 5+ high-tier probes.
+     * 4. Built-in direct fallback as last resort when [fallbackEnabled] is true.
      */
     suspend fun resolveMusicURL(track: Track, quality: Quality? = null): ResolvedTrack {
         val preferred = quality ?: Quality.MASTER
-        val tiers = qualityCascade(preferred, track.qualities.toSet(), emptySet())
         val originalScripts = scriptsFor(track.source, "musicUrl")
         val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
 
-        var alternativesLoaded = false
-        var alternatives: List<Track> = emptyList()
-        suspend fun loadAlternatives(): List<Track> {
-            if (!alternativesLoaded) {
-                alternativesLoaded = true
-                alternatives = runCatching { otherSourceFinder.findMatches(track) }
-                    .getOrDefault(emptyList())
-                    .take(8)
-            }
-            return alternatives
-        }
-
-        fun scriptSupportsTier(ls: LoadedScript, source: SourceID, tier: Quality): Boolean {
-            val qs = ls.capabilities.sources[source]?.qualities?.toSet() ?: emptySet()
-            return tier == Quality.K128 || qs.isEmpty() || qs.contains(tier)
-        }
-
-        for (tier in tiers) {
-            // 1. Original platform at current tier
-            originalScripts.forEachIndexed { scriptIdx, ls ->
-                if ((ls.script.id to track.source) in timedOutScriptSources) return@forEachIndexed
-                if (!scriptSupportsTier(ls, track.source, tier)) return@forEachIndexed
+        // 1. Original platform scripts (compacted quality ladder)
+        originalScripts.forEachIndexed { scriptIdx, ls ->
+            if ((ls.script.id to track.source) in timedOutScriptSources) return@forEachIndexed
+            val scriptQs = ls.capabilities.sources[track.source]?.qualities?.toSet() ?: emptySet()
+            val probeTiers = compactProbeTiers(preferred, track.qualities.toSet(), scriptQs)
+            for (tier in probeTiers) {
+                if ((ls.script.id to track.source) in timedOutScriptSources) break
                 runCatching { resolveViaScript(track, tier, ls) }
                     .onSuccess { url ->
                         val warn = when {
@@ -119,25 +105,40 @@ class SourceManager(
                         return ResolvedTrack(url, ResolveOrigin.Script(ls.script.name), tier, warn)
                     }
                     .onFailure {
-                        Log.d(TAG, "script '${ls.script.name}' @${tier.key} failed: ${it.message}")
+                        Log.d(TAG, "script '${ls.script.name}' ${track.source.key}@${tier.key} failed: ${it.message}")
                         if (it is JsScriptRuntime.ScriptTimeoutException) {
                             timedOutScriptSources.add(ls.script.id to track.source)
                         }
                     }
             }
+        }
 
-            // 2. Other platforms (same title + same singer) at the SAME tier before downgrading!
-            val alts = loadAlternatives()
-            for (alt in alts) {
-                val altScripts = scriptsFor(alt.source, "musicUrl")
-                for (altLs in altScripts) {
-                    if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
-                    if (!scriptSupportsTier(altLs, alt.source, tier)) continue
+        // 2. For Qishui radio/playlist tracks, try Qishui plaintext audio before burning cross-source
+        //    LX script quota (many Qishui tracks play directly without hitting third-party APIs).
+        if (fallbackEnabled && track.source == SourceID.QS) {
+            runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.let { res ->
+                return ResolvedTrack(res.url, ResolveOrigin.DirectFallback, preferred, res.warning)
+            }
+        }
+
+        // 3. Cross-platform fallback (at most 1 best match per platform, max 4)
+        val alternatives = runCatching { otherSourceFinder.findMatches(track) }
+            .getOrDefault(emptyList())
+            .take(4)
+
+        for (alt in alternatives) {
+            val altScripts = scriptsFor(alt.source, "musicUrl")
+            for (altLs in altScripts) {
+                if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
+                val scriptQs = altLs.capabilities.sources[alt.source]?.qualities?.toSet() ?: emptySet()
+                val probeTiers = compactProbeTiers(preferred, alt.qualities.toSet(), scriptQs)
+                for (tier in probeTiers) {
+                    if ((altLs.script.id to alt.source) in timedOutScriptSources) break
                     runCatching { resolveViaScript(alt, tier, altLs) }
                         .onSuccess { url ->
                             val warn = buildString {
-                                append("原 ${track.source.displayName} 源无 ${tier.displayName}，已换到 ${alt.source.displayName}")
-                                if (tier != preferred) append("（降档至 ${tier.displayName}）")
+                                append("已换到 ${alt.source.displayName} 播放")
+                                if (tier != preferred) append("（${tier.displayName}）")
                             }
                             return ResolvedTrack(url, ResolveOrigin.OtherSource(alt.source), tier, warn)
                         }
@@ -151,11 +152,14 @@ class SourceManager(
             }
         }
 
+        // 4. Built-in direct fallback (original non-QS + cross-platform)
         if (fallbackEnabled) {
-            runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.let { res ->
-                return ResolvedTrack(res.url, ResolveOrigin.DirectFallback, preferred, res.warning)
+            if (track.source != SourceID.QS) {
+                runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.let { res ->
+                    return ResolvedTrack(res.url, ResolveOrigin.DirectFallback, preferred, res.warning)
+                }
             }
-            for (alt in loadAlternatives()) {
+            for (alt in alternatives) {
                 runCatching { builtIn.resolve(alt, preferred) }.getOrNull()?.let { res ->
                     return ResolvedTrack(
                         res.url,
@@ -170,7 +174,50 @@ class SourceManager(
         if (originalScripts.isEmpty() && _loaded.value.none { it.capabilities.sources.values.any { c -> "musicUrl" in c.actions } }) {
             throw SourceException("没有脚本提供 ${track.source.displayName} 源，请到设置 → 自定义音源 导入脚本")
         }
-        throw SourceException("这首 ${track.source.displayName} 歌曲在各平台均无法获取播放地址，换一首或检查自定义音源")
+        throw SourceException("这首 ${track.source.displayName} 歌曲在各平台均无法获取播放地址")
+    }
+
+    /**
+     * Build a compact quality probe list (at most 4 tiers) to avoid hammering rate-limited
+     * LX source servers with 8 sequential probes per candidate.
+     *
+     * - If [trackQs] is known and has no lossless tier, skip extended/lossless probes entirely.
+     * - When [preferred] is an extended tier (MASTER/ATMOS_PLUS/ATMOS/HIRES), try [preferred]
+     *   once and then jump straight to FLAC → 320k → 128k instead of probing every extended tier.
+     */
+    private fun compactProbeTiers(
+        preferred: Quality,
+        trackQs: Set<Quality>,
+        scriptQs: Set<Quality>,
+    ): List<Quality> {
+        fun scriptSupports(q: Quality): Boolean =
+            q == Quality.K128 || scriptQs.isEmpty() || q in scriptQs
+
+        val hasLosslessMeta = trackQs.isEmpty() ||
+            Quality.FLAC in trackQs ||
+            Quality.FLAC24 in trackQs ||
+            trackQs.any { it.isExtendedTier }
+
+        val out = ArrayList<Quality>(4)
+        fun addIfEligible(q: Quality) {
+            if (q !in out && scriptSupports(q)) out.add(q)
+        }
+
+        if (preferred.isExtendedTier) {
+            if (hasLosslessMeta) addIfEligible(preferred)
+        } else if (preferred == Quality.FLAC24) {
+            if (hasLosslessMeta) addIfEligible(Quality.FLAC24)
+        }
+
+        val startRank = Quality.rank(preferred)
+        if (startRank <= Quality.rank(Quality.FLAC) && hasLosslessMeta) {
+            addIfEligible(Quality.FLAC)
+        }
+        if (startRank <= Quality.rank(Quality.K320) && (trackQs.isEmpty() || Quality.K320 in trackQs || hasLosslessMeta)) {
+            addIfEligible(Quality.K320)
+        }
+        addIfEligible(Quality.K128)
+        return out
     }
 
     private suspend fun resolveViaScript(track: Track, quality: Quality, ls: LoadedScript): String {

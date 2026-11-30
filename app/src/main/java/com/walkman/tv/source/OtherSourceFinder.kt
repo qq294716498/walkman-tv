@@ -22,7 +22,7 @@ class OtherSourceFinder(private val searcher: MusicSearcher) {
 
         val firstGroups = searchAllOtherSources(track.source, primaryQuery)
         val firstRanked = rank(firstGroups, track, maxIntervalDiff)
-        if (firstRanked.size >= 2) return firstRanked
+        if (firstRanked.isNotEmpty()) return firstRanked
 
         // Fallback search with clean title only (strips "(Live)"/"(完整版)" and avoids multi-artist
         // or unknown-artist strings that often return 0 results on QQ/NetEase/Kuwo/Kugou).
@@ -177,7 +177,7 @@ class OtherSourceFinder(private val searcher: MusicSearcher) {
     }
 
     private companion object {
-        const val MAX_PER_SOURCE = 2
+        const val MAX_PER_SOURCE = 1
         const val RELAXED_INTERVAL_DIFF = 20
 
         val singersRxp = Regex("[、&;；/,，|]")

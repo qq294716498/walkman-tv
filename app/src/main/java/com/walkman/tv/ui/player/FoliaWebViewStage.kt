@@ -187,8 +187,8 @@ fun FoliaWebViewStage(
             }
             delay(
                 when {
-                    !isPlaying -> 250L
-                    beatReactive -> 120L
+                    !isPlaying -> 300L
+                    beatReactive -> 200L
                     else -> 500L
                 },
             )

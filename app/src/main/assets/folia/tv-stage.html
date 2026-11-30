@@ -4,6 +4,33 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
   <title>Folia TV Stage</title>
+  <script>
+    // Android TV GPU optimization: 4K TVs report devicePixelRatio >= 2 which forces dual-layer
+    // WebGL2/PixiJS/Three.js shaders + Bloom to render at 3840x2160 with MSAA, saturating TV
+    // Mali GPUs regardless of RAM. Capping DPR to 1 (native 1080p) and disabling WebGL MSAA
+    // cuts pixel fill rate by 75%+ while staying crisp at TV viewing distance.
+    (function () {
+      try {
+        Object.defineProperty(window, 'devicePixelRatio', {
+          get: function () { return 1; },
+          configurable: true,
+        });
+      } catch (_) {}
+      try {
+        var origGetContext = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+          if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+            var patched = Object.assign({}, attrs || {}, {
+              antialias: false,
+              powerPreference: 'high-performance',
+            });
+            return origGetContext.call(this, type, patched);
+          }
+          return origGetContext.call(this, type, attrs);
+        };
+      } catch (_) {}
+    })();
+  </script>
   <script type="module" crossorigin src="./assets/stage-BHKwSEnN.js"></script>
   <link rel="modulepreload" crossorigin href="./assets/rolldown-runtime-hePW80VL.js">
   <link rel="modulepreload" crossorigin href="./assets/react-Cvdyeg_0.js">
