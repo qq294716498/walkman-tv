@@ -1077,15 +1077,15 @@ private fun EffectsPane(
                     .background(Color.White.copy(alpha = 0.05f))
                     .padding(14.dp),
             ) {
-                Text("渲染分辨率档位（流畅度 vs 清晰度）", color = AppColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("渲染分辨率（默认 1080P，最大 2K）", color = AppColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
-                Text("电视若出现掉帧，切到「0.5× 性能优先」可大幅提升帧率", color = AppColors.TextSecondary, fontSize = 11.sp)
+                Text("电视若出现掉帧，切到「720P 流畅」可大幅提升帧率；高配机型可选「2K 超清」", color = AppColors.TextSecondary, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FoliaRenderQuality.entries.forEach { q ->
+                    FoliaRenderQuality.selectable.forEach { q ->
                         TvPill(
                             onClick = { onUpdateSettings { it.copy(foliaRenderQuality = q) } },
-                            selected = settings.foliaRenderQuality == q,
+                            selected = settings.foliaRenderQuality.normalized == q,
                             accent = accent,
                         ) {
                             Text(q.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)

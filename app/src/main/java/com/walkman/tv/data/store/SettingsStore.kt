@@ -118,13 +118,21 @@ enum class FoliaAiPalette(
     NOIR("黑金胶片", "香槟金与碳黑胶片，高级电影质感", 0xFFEAB308, 0xFFFEF08A, 0xFF1C1917, 0xFF292524),
 }
 
-/** WebView stage rendering resolution scale to tune TV smoothness vs sharpness. */
+/** WebView stage rendering resolution preset (720P min, 1080P default, 2K max on 1080p logical TV stage). */
 @Serializable
 enum class FoliaRenderQuality(val label: String, val scale: Float) {
-    ULTRA_LOW("0.23× 极低省电", 0.23f),
-    PERFORMANCE("0.5× 性能优先", 0.5f),
-    BALANCED("0.75× 均衡推荐", 0.75f),
-    ULTRA("1.0× 原生清晰", 1.0f),
+    /** Legacy enum kept for saved settings JSON compatibility; maps to 720P. */
+    ULTRA_LOW("720P 流畅", 0.67f),
+    PERFORMANCE("720P 流畅", 0.67f),
+    BALANCED("1080P 标准", 1.0f),
+    ULTRA("2K 超清", 1.33f);
+
+    val normalized: FoliaRenderQuality
+        get() = if (this == ULTRA_LOW) PERFORMANCE else this
+
+    companion object {
+        val selectable: List<FoliaRenderQuality> = listOf(PERFORMANCE, BALANCED, ULTRA)
+    }
 }
 
 /** Folia typography family style. */
