@@ -62,6 +62,14 @@
   <link rel="modulepreload" crossorigin href="./assets/estimatedLineTiming-BsUn_MD0.js">
   <link rel="stylesheet" crossorigin href="./assets/usePlayerChromeSettingsStore-QTgsb78Q.css">
   <link rel="stylesheet" crossorigin href="./assets/stage-B0pztl3m.css">
+  <style>
+    /* Disable CSS backdrop-filter over live WebGL canvases: on Android TV WebView,
+       backdrop-blur forces Chromium to read back and re-blur the WebGL framebuffer every frame. */
+    *, *::before, *::after {
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
+  </style>
 </head>
 <body style="margin:0;padding:0;overflow:hidden;background:#070a12;">
   <div id="root" style="width:100vw;height:100vh;overflow:hidden;"></div>

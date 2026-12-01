@@ -14,13 +14,19 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -89,13 +95,21 @@ import com.walkman.tv.ui.components.TvFocusable
 import com.walkman.tv.ui.components.TvPill
 import com.walkman.tv.ui.theme.AppColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @Composable
 fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
   val controller = appContainer.playbackController
-  val state by controller.state.collectAsState()
+  // Strip per-second positionMs ticks at the root so FoliaWebViewStage and the outer layout
+  // never recompose every second while playing. ProgressBar & LyricPane subscribe locally.
+  val state by remember {
+    controller.state
+      .map { it.copy(positionMs = 0L, durationMs = 0L) }
+      .distinctUntilChanged()
+  }.collectAsState(initial = controller.state.value.copy(positionMs = 0L, durationMs = 0L))
   val lyrics by controller.lyrics.collectAsState()
   val love by appContainer.libraryStore.love.collectAsState()
   val settings by appContainer.settingsStore.settings.collectAsState()
@@ -427,8 +441,8 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
-            val status = state.error ?: (if (state.resolving) "正在获取播放地址…" else state.warning)
-            if (settings.showDebugInfo && status != null) {
+            val status = state.error ?: state.warning ?: if (settings.showDebugInfo && state.resolving) "正在获取播放地址…" else null
+            if (status != null) {
               Text(
                 status,
                 color = if (state.error != null) AppColors.Danger else AppColors.Warning,
@@ -482,9 +496,8 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
                 }
               }
             }
-            // 播放调试信息（设置里开启）：获取地址 / 失败自动跳过 / 换源降级，排查音源问题用。
-            val status = state.error ?: (if (state.resolving) "正在获取播放地址…" else state.warning)
-            if (settings.showDebugInfo && status != null) {
+            val status = state.error ?: state.warning ?: if (settings.showDebugInfo && state.resolving) "正在获取播放地址…" else null
+            if (status != null) {
               Text(
                 status,
                 color = if (state.error != null) AppColors.Danger else AppColors.Warning,
@@ -495,9 +508,8 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
               )
             }
             Spacer(Modifier.height(18.dp))
-            LyricPane(
-              lyrics,
-              state.positionMs,
+            LiveLyricPane(
+              lyrics = lyrics,
               lyricSize = lyricSize,
               lyricStyle = effectiveLyricStyle,
               isPlaying = state.isPlaying,
@@ -538,10 +550,9 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
       ) {
         Column {
           Spacer(Modifier.height(6.dp))
-          ProgressBar(
-            state.positionMs,
-            state.durationMs,
+          LiveProgressBar(
             onSeek = { controller.seekTo(it) },
+            onInteract = { idleTick++ },
             focusRequester = progressFocus,
             downFocusRequester = playFocus,
           )
@@ -650,7 +661,7 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
 // ============== Vinyl disc (去除了中心小黑洞，封面直达圆心) =====================================================================
 
 @Composable
-private fun VinylDisc(
+internal fun VinylDisc(
   picURL: String?,
   isPlaying: Boolean,
   palette: VinylPalette,
@@ -763,7 +774,7 @@ private fun VinylGrooves(palette: VinylPalette, modifier: Modifier) {
 }
 
 /** 黑胶配色：盘面底色 / 径向渐变 / 内外描边 / 外圈光晕。GREEN 即原版配色。 */
-private class VinylPalette(
+internal class VinylPalette(
   val base: Color,
   val body: List<Color>,
   val rim: Color,
@@ -771,7 +782,7 @@ private class VinylPalette(
   val glowStrength: Float = 1f,
 )
 
-private fun vinylPalette(color: com.walkman.tv.data.store.VinylColor): VinylPalette = when (color) {
+internal fun vinylPalette(color: com.walkman.tv.data.store.VinylColor): VinylPalette = when (color) {
   com.walkman.tv.data.store.VinylColor.GREEN -> VinylPalette(
     base = Color(0xFF0E2818),
     body = listOf(Color(0xFF0A1F12), Color(0xFF112F1C), Color(0xFF1B4528)),
@@ -1148,12 +1159,62 @@ private const val SCRUB_MAX_PER_SEC = 60_000f
 private const val SCRUB_ACCEL_PER_SEC2 = 40_000f
 private const val SCRUB_RELEASE_TIMEOUT_MS = 1_000L
 
+@Composable
+private fun LiveProgressBar(
+  onSeek: (Long) -> Unit,
+  onInteract: () -> Unit = {},
+  focusRequester: FocusRequester,
+  downFocusRequester: FocusRequester,
+) {
+  val controller = appContainer.playbackController
+  val timing by remember {
+    controller.state.map { it.positionMs to it.durationMs }.distinctUntilChanged()
+  }.collectAsState(initial = controller.state.value.let { it.positionMs to it.durationMs })
+  ProgressBar(
+    positionMs = timing.first,
+    durationMs = timing.second,
+    onSeek = onSeek,
+    onInteract = onInteract,
+    focusRequester = focusRequester,
+    downFocusRequester = downFocusRequester,
+  )
+}
+
+@Composable
+private fun LiveLyricPane(
+  lyrics: List<com.walkman.tv.playback.LyricLine>,
+  lyricSize: com.walkman.tv.data.store.LyricSize,
+  lyricStyle: com.walkman.tv.data.store.LyricStyle,
+  isPlaying: Boolean,
+  showTranslation: Boolean,
+  accentColor: Color = AppColors.AccentGreen,
+  brightColor: Color = AppColors.LyricActive,
+  modifier: Modifier = Modifier,
+) {
+  val controller = appContainer.playbackController
+  val positionMs by remember {
+    controller.state.map { it.positionMs }.distinctUntilChanged()
+  }.collectAsState(initial = controller.state.value.positionMs)
+  LyricPane(
+    lyrics = lyrics,
+    positionMs = positionMs,
+    lyricSize = lyricSize,
+    lyricStyle = lyricStyle,
+    isPlaying = isPlaying,
+    showTranslation = showTranslation,
+    accentColor = accentColor,
+    brightColor = brightColor,
+    modifier = modifier,
+  )
+}
+
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun ProgressBar(
   positionMs: Long,
   durationMs: Long,
   onSeek: (Long) -> Unit,
+  onInteract: () -> Unit = {},
   focusRequester: FocusRequester,
   downFocusRequester: FocusRequester,
 ) {
@@ -1163,6 +1224,9 @@ private fun ProgressBar(
   var scrubStartPos by remember { mutableStateOf(0L) }
   var scrubStartAt by remember { mutableStateOf(0L) }
   var lastKeyAt by remember { mutableStateOf(0L) }
+  var touchScrubbing by remember { mutableStateOf(false) }
+  var touchPreviewMs by remember { mutableStateOf(0L) }
+  var barWidthPx by remember { mutableStateOf(0) }
 
   fun commit() {
     if (scrubDir == 0) return
@@ -1191,8 +1255,17 @@ private fun ProgressBar(
     }
   }
 
-  val shownMs = if (scrubDir != 0) previewMs else positionMs
+  val isScrubbing = touchScrubbing || scrubDir != 0
+  val activeVisual = focused || touchScrubbing
+  val shownMs = when {
+    touchScrubbing -> touchPreviewMs
+    scrubDir != 0 -> previewMs
+    else -> positionMs
+  }
   val fraction = if (durationMs > 0) (shownMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+  val density = androidx.compose.ui.platform.LocalDensity.current
+  val thumbHalfPx = with(density) { 7.dp.roundToPx() }
+
   Column(
     modifier = Modifier
       .fillMaxWidth()
@@ -1233,26 +1306,83 @@ private fun ProgressBar(
       }
       .focusable(),
   ) {
+    // Generous vertical touch target (28dp) so fingers / air-mouse can easily tap or drag the bar.
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .height(if (focused) 6.dp else 3.dp)
-        .clip(RoundedCornerShape(3.dp))
-        .background(if (focused) AppColors.Card.copy(alpha = 0.9f) else AppColors.Card),
+        .height(28.dp)
+        .onSizeChanged { barWidthPx = it.width }
+        .pointerInput(durationMs) {
+          if (durationMs <= 0L) return@pointerInput
+          awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            down.consume()
+            onInteract()
+            fun xToMs(x: Float): Long {
+              val w = barWidthPx.coerceAtLeast(1).toFloat()
+              val ratio = (x / w).coerceIn(0f, 1f)
+              return (ratio * durationMs).toLong().coerceIn(0L, durationMs)
+            }
+            var latestMs = xToMs(down.position.x)
+            touchScrubbing = true
+            touchPreviewMs = latestMs
+            var committed = false
+            while (true) {
+              val event = awaitPointerEvent()
+              val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull() ?: break
+              if (!change.pressed) {
+                change.consume()
+                onSeek(latestMs)
+                onInteract()
+                committed = true
+                break
+              }
+              latestMs = xToMs(change.position.x)
+              touchPreviewMs = latestMs
+              change.consume()
+              onInteract()
+            }
+            if (!committed) {
+              touchScrubbing = false
+            } else {
+              touchScrubbing = false
+            }
+          }
+        },
+      contentAlignment = Alignment.CenterStart,
     ) {
       Box(
         modifier = Modifier
-          .fillMaxWidth(fraction)
-          .fillMaxHeight()
-          .background(AppColors.AccentGreen),
-      )
+          .fillMaxWidth()
+          .height(if (activeVisual) 6.dp else 3.dp)
+          .clip(RoundedCornerShape(3.dp))
+          .background(if (activeVisual) AppColors.Card.copy(alpha = 0.9f) else AppColors.Card),
+      ) {
+        Box(
+          modifier = Modifier
+            .fillMaxWidth(fraction)
+            .fillMaxHeight()
+            .background(AppColors.AccentGreen),
+        )
+      }
+      if (activeVisual && barWidthPx > 0) {
+        val thumbX = ((barWidthPx * fraction).toInt() - thumbHalfPx)
+          .coerceIn(0, (barWidthPx - thumbHalfPx * 2).coerceAtLeast(0))
+        Box(
+          modifier = Modifier
+            .offset { IntOffset(thumbX, 0) }
+            .size(14.dp)
+            .clip(CircleShape)
+            .background(Color.White),
+        )
+      }
     }
-    Row(modifier = Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
       Text(
         fmt(shownMs),
-        color = if (focused) AppColors.AccentGreen else AppColors.TextMuted,
+        color = if (activeVisual || isScrubbing) AppColors.AccentGreen else AppColors.TextMuted,
         fontSize = 11.sp,
-        fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+        fontWeight = if (activeVisual || isScrubbing) FontWeight.Bold else FontWeight.Normal,
       )
       Text(fmt(durationMs), color = AppColors.TextMuted, fontSize = 11.sp)
     }

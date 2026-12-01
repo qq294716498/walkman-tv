@@ -1061,6 +1061,26 @@ private fun EffectsPane(
         }
         item {
             StudioToggleItem(
+                title = "舞台辉光（Bloom 泛光）",
+                desc = "开启歌词与粒子辉光（已压缩电视端 FBO 层级）；关闭可大幅提升帧率",
+                checked = settings.foliaGlowEnabled,
+                accent = accent,
+                bright = bright,
+                onClick = { onUpdateSettings { it.copy(foliaGlowEnabled = !it.foliaGlowEnabled) } },
+            )
+        }
+        item {
+            StudioToggleItem(
+                title = "背景胶片颗粒（Latent Dithering，默认关闭）",
+                desc = "开启后为隐现背景叠加第二层颗粒着色器；关闭可省约 40% 背景 GPU 负载",
+                checked = settings.foliaFilmGrain,
+                accent = accent,
+                bright = bright,
+                onClick = { onUpdateSettings { it.copy(foliaFilmGrain = !it.foliaFilmGrain) } },
+            )
+        }
+        item {
+            StudioToggleItem(
                 title = "底部翻译字幕条（默认关闭）",
                 desc = "开启后在画面底部以透明柔光文字显示外语歌词中文翻译",
                 checked = settings.foliaShowBottomSubtitle,
@@ -1077,9 +1097,9 @@ private fun EffectsPane(
                     .background(Color.White.copy(alpha = 0.05f))
                     .padding(14.dp),
             ) {
-                Text("渲染分辨率（默认 1080P，最大 2K）", color = AppColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text("渲染分辨率（默认 1080P，最大 2K，全程关闭抗锯齿）", color = AppColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(4.dp))
-                Text("电视若出现掉帧，切到「720P 流畅」可大幅提升帧率；高配机型可选「2K 超清」", color = AppColors.TextSecondary, fontSize = 11.sp)
+                Text("电视若掉帧，切到「720P 流畅」或「480P 极速」会同时降低前景歌词与动态背景 GPU 负载", color = AppColors.TextSecondary, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FoliaRenderQuality.selectable.forEach { q ->

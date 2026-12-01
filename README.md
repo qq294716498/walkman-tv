@@ -1,86 +1,138 @@
-# 好听-TV
+<div align="center">
 
-基于 [SincereXing/walkman-tv（原版 WALKMAN）](https://github.com/SincereXing/walkman-tv) 修改的 Android TV 音乐播放器。本仓库保留原版的 Kotlin、Jetpack Compose for TV 架构与遥控器交互，并加入多账号音乐内容、推荐页分层、语音搜索、应用内更新和电视品牌图标。感谢原作者和原项目贡献者；具体改动见[本版新增内容](#本版新增内容)。
+<img src="app/src/main/res/drawable-nodpi/haoting_tv_banner.png" alt="好听-TV Banner" width="340" />
 
-本项目采用 [Apache License 2.0](LICENSE)。它与原版使用不同的应用 ID（`com.walkman.tv.autosource`），可同时安装；两者的账号、歌单和设置数据不会自动互通。
+# 好听-TV（Walkman TV 增强版）
 
-> **使用前先看：**部分在线歌曲需要在「设置 → 自定义音源」导入兼容 lx-music v4 协议的脚本才能解析播放地址。应用不提供音源脚本或版权音频；各平台接口、登录和语音识别的可用性取决于平台与电视系统。
+**专为 Android TV / 客厅大屏打造的 Hi-Res 音乐与 Folia 动态歌词舞台播放器**
+
+[![Release](https://img.shields.io/github/v/release/qq294716498/walkman-tv?style=flat-square&color=10B981)](https://github.com/qq294716498/walkman-tv/releases/latest)
+[![Android](https://img.shields.io/badge/Android%20TV-6.0%2B%20(API%2023)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/qq294716498/walkman-tv/releases)
+[![Kotlin](https://img.shields.io/badge/Kotlin-Compose%20for%20TV-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
+
+<br />
+
+<img src="docs/images/hero-showcase.jpg" alt="好听-TV 主界面视觉概览" width="100%" />
+
+</div>
+
+---
+
+> **项目说明**：本项目基于 [SincereXing/walkman-tv（原版 WALKMAN）](https://github.com/SincereXing/walkman-tv) 深度演进，保留其 Kotlin + Jetpack Compose for TV + Media3 架构与遥控器交互，采用独立包名 `com.walkman.tv.autosource`（可与原版共存）。遵循 [Apache License 2.0](LICENSE)。
+>
+> **使用前须知**：部分在线曲目需在「设置 → 自定义音源」导入兼容 **lx-music v4 协议** 的用户脚本以解析真实音频流；应用本身不内置音源脚本或版权音乐内容。
+
+---
+
+## 核心亮点
+
+### 1. Folia 沉浸式 GPU 动态歌词舞台（专为电视 GPU 深度调优）
+
+<p align="center">
+  <img src="docs/images/folia-stage.jpg" alt="Folia 动态歌词舞台" width="92%" />
+</p>
+
+- **开箱即用的丰富歌词样式**：播放器内直接打开「歌词样式工坊」，涵盖原生「经典」「类苹果（60fps 像素扫光 + 黑胶转盘）」与 **18 套 Folia WebGL2 / PixiJS / Three.js 动态舞台模板**、**6 种流动背景**、字体族、字号倍率、律动强度、日间模式与随机切换。
+- **针对电视芯片（如 Mali-G52）专项优化**：
+  - 提供直观的 **480P 极速 / 720P 流畅 / 1080P 标准（默认） / 2K 超清** 分辨率预设，**同步缩放前景歌词与动态背景着色器**；
+  - 全分辨率强制关闭昂贵的 WebGL 硬件抗锯齿与 CSS `backdrop-filter` 纹理回读；
+  - 前景歌词与动画锁定 **60Hz / 屏幕原生刷新率**，底层慢速流动背景独立 30fps 节流，并将 Bloom 辉光 FBO 层级压缩减半；
+  - 内置「舞台辉光（Bloom）」与「背景胶片颗粒（Latent Dithering，默认关闭单着色器）」开关，自由平衡画质与帧率；
+  - 根布局隔离 1Hz 进度心跳，隐藏控件时外层 Compose 零多余重组。
+
+### 2. 多平台云音乐与汽水电台
+
+<p align="center">
+  <img src="docs/images/cloud-library.jpg" alt="云歌单与汽水电台" width="92%" />
+</p>
+
+- **汽水音乐（抖音体系）**：支持车机 OpenSDK 扫码登录、私人歌单与**汽水电台无限续播**（默认模式、熟悉模式、新鲜探索及全部场景/情绪电台，队列播完自动续载下一批 20 首）。
+- **网易云音乐**：支持扫码 / 手机号验证码登录、多账号切换，内置**每日推荐、私人雷达、我的云盘、播客、私人 FM、心动模式、最近播放**与推荐歌单。
+- **QQ 音乐 & 全平台聚合**：支持 QQ 音乐扫码登录与个人歌单；首页发现页与歌单/榜单/搜索覆盖 **汽水、酷我、酷狗、QQ 音乐、网易云**。
+- **LX Sync Server 歌单同步**：内置洛雪同步服务客户端，支持启动自动同步与收藏/自建歌单变更自动推送。
+
+### 3. 智能音质解析：先降质秒播 + 同歌同歌手无缝切高音质
+
+- **8 档音质体系与真实码率探测**：支持 `Master 臻品母带`、`Atmos+`、`Atmos`、`Hi-Res`、`24bit FLAC`、`FLAC`、`320k`、`128k`，并通过文件头实测（`AudioSpecProbe`）校准展示真实规格（如 `FLAC 24bit/96kHz`）。
+- **优先降质秒播 + 无缝升级**：
+  - 切歌时优先在原平台快速降级起播，避免反复探测拖慢起播或打爆第三方音源限流；
+  - 一旦触发降质，后台静默搜索其他平台**歌名与作者完全一致且时长吻合**的高音质版本，预先校验直链可用后**按当前播放进度无缝切换**；
+  - 降级与无缝切换状态常驻显示在播放页标题下方；真正无法播放的歌曲自动跳过并弹出顶部浮层提示。
+- **多源歌词兜底**：自动结合当前平台、汽水 KRC/LRC 与跨平台歌词补全。
+
+### 4. 为客厅与大屏打磨的交互细节
+
+- **零卡顿预加载页**：点击首页 Banner、推荐歌单、排行榜、登录歌单立即进入无进度条呼吸骨架屏预加载页，后台拉取完成后原地刷新列表，随时按返回键可取消。
+- **输入即搜**：搜索页移除多余的「搜索」确认键，遥控器键盘输入或删除字符时自动防抖实时出结果，同时支持手机局域网扫码输入。
+- **遥控器 + 触摸/飞鼠双适配**：播放器底部进度条既支持遥控器左右键加速快进/快退，也支持触屏/鼠标/飞鼠直接点击与水平拖拽跳转。
+- **音频输出掌控**：内置均衡器、硬件音频直通（Audio Offload）开关与强制软解开关，兼容各类电视盒子与功放设备。
+
+---
+
+## 功能一览
+
+| 模块 | 主要能力 |
+| --- | --- |
+| **发现与推荐** | 多平台首页 Banner 轮播、推荐歌单、热门排行榜、点击即进预加载页 |
+| **登录歌单 / 电台** | 汽水电台（无限续播 + 场景模式）、汽水/网易云/QQ 多账号歌单、网易云每日推荐/雷达/云盘/播客/最近播放 |
+| **实时搜索** | 汽水、酷我、酷狗、QQ、网易云聚合搜索；输入即搜（自动防抖）、遥控键盘与手机扫码输入 |
+| **播放器与歌词** | Media3 ExoPlayer、Hi-Res 文件头实测徽章、Folia 18 套动态歌词舞台、原生经典/类苹果歌词、触摸拖拽进度条、MV 播放 |
+| **智能音源与同步** | QuickJS 运行 lx-music v4 脚本、降质秒播 + 后台无缝升音质、无法播放自动跳过提示、LX Sync Server 自动同步 |
+| **本地与下载** | 单曲/批量下载、SAF 自定义目录、标签写入、本地音乐扫描、收藏/历史/自建歌单、应用内自动检查更新 |
+
+---
 
 ## 下载与安装
 
-在 [Releases](https://github.com/qq294716498/walkman-tv/releases/latest) 下载适合电视的 APK：
+前往 [Releases](https://github.com/qq294716498/walkman-tv/releases/latest) 下载适合设备的 APK：
 
-| 文件名中的标记 | 适用设备 |
+| 文件名后缀 | 适用设备 |
 | --- | --- |
-| `universal` | 不确定处理器类型时选择；包含全部 ABI |
-| `arm64-v8a` | 大多数 64 位 ARM 电视或盒子 |
-| `armeabi-v7a` | 32 位 ARM 设备 |
+| `arm64-v8a` | 绝大多数 64 位 Android TV / 电视盒子（推荐，体积更小） |
+| `armeabi-v7a` | 老款 32 位 ARM 电视或盒子 |
 | `x86_64` | x86 设备或 Android TV 模拟器 |
+| `universal` | 不确定架构时的全平台通用包 |
 
-正式发布文件名形如 `好听-TV-1.4.0-universal-release.apk`。系统最低要求 Android 6.0（API 23）。可通过电视文件管理器从 U 盘安装，或使用 `adb install`。升级时保留相同应用 ID 和签名即可覆盖安装；如果电视提示签名不一致，先备份本版数据，再决定是否卸载旧包。
+- **最低系统要求**：Android 6.0（API 23）及以上。
+- **安装方式**：U 盘拷贝通过电视文件管理器安装，或电脑执行 `adb install <apk>`。
+- **应用内更新**：在「设置 → 检查更新」可直接拉取本仓库最新 Release 并按当前设备 ABI 自动下载安装。
 
-应用内「设置 → 检查更新」读取**本仓库**的最新 GitHub Release，并选择与设备 ABI 匹配的 APK。下载和安装需要电视能够访问 GitHub、授予安装未知应用权限。测试构建可在 [GitHub Actions](https://github.com/qq294716498/walkman-tv/actions) 下载，发布版以 Releases 为准。
+---
 
-## 本版新增内容
+## 快速上手
 
-- **推荐页分层：**「公开推荐」保留原版的推荐歌单、排行榜、左侧正在播放区，以及酷我、酷狗、QQ 音乐、网易云等已启用平台；「账号音乐」集中显示登录后的内容。顶部主导航结构保持不变。
-- **账号歌单管理：**支持多个网易云与 QQ 音乐账号；按「全部 / 网易云收藏 / QQ 音乐」和具体账号筛选。每页默认展示 12 个紧凑歌单卡片，需要时展开全部；账号添加、切换和移除入口位于账号页底部。网易云收藏依据接口的收藏标记筛选。QQ 接口未返回的歌单不显示。
-- **网易云个性化：**账号连接后可使用私人 FM、心动模式及为你推荐的歌单；支持扫码或中国大陆 +86 手机号验证码登录。若平台要求更换登录方式，以平台实际提示为准。
-- **QQ 音乐账号：**支持扫码登录和账号歌单。QQ 登录不会替换原版的公开 QQ 搜索、排行榜和歌单功能。
-- **搜索语音输入：**在原有遥控器键盘与手机扫码输入之外加入语音搜索。优先请求电视内置麦克风（支持的 Android 版本上），识别后沿用原有多平台搜索；电视必须向第三方应用提供系统语音识别服务，只有内置语音助手并不保证可用。
-- **品牌与更新：**应用内名称统一为「好听-TV」，新增带透明背景的 16:9 电视启动横幅；保留方形应用图标。应用内更新指向本仓库，并支持从本仓库自动获取 LX 音源提示地址的更新。
+1. **导入自定义音源**：进入「设置 → 自定义音源」，通过局域网手机扫码、URL 或本地文件导入 lx-music v4 脚本。
+2. **连接云账号**：进入顶部「登录歌单」底部管理账号，扫码连接汽水音乐、网易云音乐或 QQ 音乐，即可使用汽水电台与个人歌单。
+3. **调校 Folia 歌词舞台**：播放界面按遥控器打开「歌词样式」，可自由切换 18 套动态舞台、背景模式、分辨率（`480P` / `720P` / `1080P` / `2K`）以及辉光/颗粒开关。
+4. **开启歌单云同步（可选）**：在「设置」中配置 LX Sync Server 地址与同步密钥，实现跨设备收藏与歌单自动同步。
 
-[查看电视横版图标](app/src/main/res/drawable-nodpi/haoting_tv_banner.png)。
+---
 
-## 原版功能保留
+## 技术栈与本地构建
 
-| 区域 | 功能 |
-| --- | --- |
-| 推荐与平台浏览 | 公开推荐、排行榜、歌单广场；可在设置中选择发现页平台 |
-| 搜索 | 酷我、酷狗、QQ 音乐、网易云等平台聚合搜索与筛选；遥控器键盘、手机扫码、语音输入 |
-| 播放器 | Media3 后台播放、全屏封面、逐行歌词、波形与播放控制、MV |
-| 我的列表 | 收藏、播放历史、自建歌单、本地持久化 |
-| 歌单导入 | 从网易云、QQ 音乐、酷狗、酷我分享链接导入在线歌单 |
-| 下载与本地音乐 | 单曲和整单下载、音质选择、下载目录、音频标签；扫描并导入本地音乐 |
-| 自定义音源 | 通过 URL、文件、脚本内容或手机扫码导入 lx-music v4 兼容 JS 脚本 |
-
-**酷狗只是不参与新增的账号登录体系；原版酷狗公开功能仍保留。** 平台目录和播放接口可能随平台调整而变化；账号歌单、封面和在线歌曲以实际可用结果为准。
-
-### 音质与音源
-
-应用按所选目标音质尝试获取可用版本，并在无法获得目标音质时逐级降级。支持 `master`、`atmos_plus`、`atmos`、`hires`、`flac24bit`、`flac`、`320k`、`128k` 等档位；实际可播放音质取决于平台、账号权限和所用自定义脚本。
-
-自定义源兼容 [洛雪音乐 lx-music](https://github.com/lyswhut/lx-music-mobile) v4 用户脚本协议。脚本主要用于播放地址与歌词解析；搜索、排行榜和歌单目录由平台接口提供。请仅使用有权访问的内容和可信脚本。
-
-## 基本操作
-
-1. 安装并打开应用，使用遥控器方向键移动焦点，按 OK 选择，按返回键关闭当前页面或弹层。支持的页面也可点击操作。
-2. 若歌曲无法解析，在「设置 → 自定义音源」导入自己的兼容脚本，按需调整播放音质和发现页平台。
-3. 在「推荐 → 账号音乐」底部进入账号管理，添加 QQ 音乐或网易云账号。返回账号音乐页后选择平台、账号与歌单。
-4. 搜索时可使用电视键盘、语音按钮或手机扫码。扫码输入要求手机与电视处于可互访的局域网。
-
-账号登录凭据保存在电视应用的本地数据中，不写入 Git 仓库；移除账号后将从应用中删除相应会话。请勿在公开 Issue 或截图中粘贴 Cookie、验证码或完整二维码。
-
-## 技术与构建
-
-- Kotlin、Jetpack Compose for TV、Media3 ExoPlayer / Session
-- OkHttp、Coroutines / StateFlow、Coil
-- QuickJS 运行自定义源脚本；NanoHTTPD 与 ZXing 提供手机扫码输入
-- Android SDK（`compileSdk 36`、`minSdk 23`、`targetSdk 34`）及 JDK 17
-
-在配置好 Android SDK 的构建环境中运行：
+- **UI 与架构**：Kotlin、Jetpack Compose for TV、Material 3、Coroutines / StateFlow
+- **音视频内核**：AndroidX Media3（ExoPlayer / AudioProcessor 实时电平 / 音频直通与软解切换）
+- **可视化舞台**：Offline WebView + Folia Engine（PixiJS v8 / Three.js / WebGL2 Shaders）
+- **脚本与网络**：QuickJS（lx-music v4 沙箱）、OkHttp、Coil、NanoHTTPD + ZXing（局域网扫码）
+- **构建环境**：JDK 17、Android SDK（`compileSdk 36`、`minSdk 23`、`targetSdk 34`）
 
 ```bash
-./gradlew testDebugUnitTest assembleDebug
+# 运行全部单元测试
+./gradlew testDebugUnitTest
+
+# 构建 Debug / Release APK（输出在 app/build/outputs/apk/）
+./gradlew assembleDebug
 ./gradlew assembleRelease
 ```
 
-输出位于 `app/build/outputs/apk/`。Debug APK 使用仓库已有的调试签名以便测试。Release 工作流在本版合入 main 时创建 v1.4.0 Release，也支持后续推送 `v*` 标签构建并上传四种 APK；如未配置仓库的 Release 签名密钥，现有工作流会回退到调试签名。需要正式分发签名时，请先配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`。
+自动化构建见 [.github/workflows/debug.yml](.github/workflows/debug.yml) 与 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
-主要代码位于 `app/src/main/java/com/walkman/tv/`：`cloud/` 处理 QQ/网易云账号，`source/` 处理平台目录与音源脚本，`playback/` 处理播放、下载和更新，`ui/` 为 TV 页面与焦点交互。自动构建见 [Debug workflow](.github/workflows/debug.yml) 与 [Release workflow](.github/workflows/release.yml)。
+---
 
-## 来源、许可与声明
+## 致谢与免责声明
 
-本项目是从 **[SincereXing/walkman-tv](https://github.com/SincereXing/walkman-tv)** 派生的修改版，保留原版的 Android TV 播放器基础功能和 Apache-2.0 许可。本版增加的账号、推荐页、语音、品牌与更新功能由本仓库维护；问题与更新请在本仓库反馈。感谢 [洛雪音乐 lx-music](https://github.com/lyswhut/lx-music-mobile) 的脚本协议与社区生态。
-
-本项目与 QQ 音乐、网易云音乐、酷狗音乐、酷我音乐及原版作者均无官方合作关系。应用不内置或提供版权音乐内容，请遵守相关服务条款并支持正版。
+- 感谢原版项目 [SincereXing/walkman-tv](https://github.com/SincereXing/walkman-tv) 提供的优秀电视端架构与基础实现。
+- 感谢 [whycfawa/folia-android](https://github.com/whycfawa/folia-android) 提供的动态歌词舞台视觉引擎与模板创意。
+- 感谢 [洛雪音乐 lx-music](https://github.com/lyswhut/lx-music-mobile) 的自定义源脚本协议与同步生态。
+- 本项目仅供个人学习与技术交流使用，与汽水音乐、网易云音乐、QQ 音乐、酷狗音乐、酷我音乐均无官方关联；应用不提供或存储任何版权音频内容，请支持正版音乐。

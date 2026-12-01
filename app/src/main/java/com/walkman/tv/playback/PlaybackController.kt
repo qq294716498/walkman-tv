@@ -612,15 +612,11 @@ class PlaybackController(
             player.setMediaItem(upgradeItem, resumePos)
             player.prepare()
             player.playWhenReady = wasPlaying
+            val upgradeMsg = "已无缝切换至 ${upgrade.origin.label} · ${upgrade.quality.displayName}"
             _state.value = _state.value.copy(
                 originLabel = upgrade.origin.label,
                 quality = upgrade.quality,
-                warning = null,
-            )
-            postNotice(
-                "已无缝切换至 ${upgrade.origin.label} · ${upgrade.quality.displayName}",
-                isError = false,
-                durationMs = 3_000L,
+                warning = upgradeMsg,
             )
         }
     }

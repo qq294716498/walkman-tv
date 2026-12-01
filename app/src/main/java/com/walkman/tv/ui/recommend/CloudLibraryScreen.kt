@@ -64,7 +64,14 @@ import com.walkman.tv.ui.theme.AppColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private data class CloudDetailView(val title: String, val subtitle: String?, val tracks: List<Track>)
+private data class CloudDetailView(
+    val requestId: Long,
+    val title: String,
+    val subtitle: String?,
+    val tracks: List<Track>,
+    val loading: Boolean = false,
+    val error: String? = null,
+)
 private data class CloudAccountOption(val source: SourceID, val id: String, val name: String)
 private data class CloudPlaylistEntry(
     val account: CloudAccountOption,
@@ -73,6 +80,7 @@ private data class CloudPlaylistEntry(
 )
 
 private enum class CloudFilter { All, Qishui, Netease, NeteaseFavorites, Qq }
+private enum class RadioHubTab { Qishui, Netease }
 
 private fun SourceID.cloudShortLabel(): String = when (this) {
     SourceID.QS -> "汽水"
@@ -102,7 +110,8 @@ fun CloudLibraryScreen(
 ) {
     val scope = rememberCoroutineScope()
     var detail by remember { mutableStateOf<CloudDetailView?>(null) }
-    var loadingDetail by remember { mutableStateOf(false) }
+    var detailJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var detailSeq by remember { mutableStateOf(0L) }
     var showAccountPreview by remember { mutableStateOf(false) }
     var showLxSync by remember { mutableStateOf(false) }
 
@@ -116,6 +125,10 @@ fun CloudLibraryScreen(
             netease.accounts.map { CloudAccountOption(SourceID.WY, it.id, it.nickname) } +
             qq.accounts.map { CloudAccountOption(SourceID.TX, it.id, it.name) }
     }
+
+    // Top Radio Hub tab (horizontal switch: 汽水电台 | 网易云电台)
+    var radioTab by remember { mutableStateOf(RadioHubTab.Qishui) }
+    var activeNeteaseMode by remember { mutableStateOf("私人 FM") }
 
     // Qishui Radio state (default mode collapsed by default; expands to scene/mood modes)
     var activeRadioMode by remember { mutableStateOf(QishuiAccount.DEFAULT_FEED_MODE) }
@@ -240,34 +253,54 @@ fun CloudLibraryScreen(
         loadedRecommendKey = loadKey
     }
 
+    fun closeDetail() {
+        detailJob?.cancel()
+        detailJob = null
+        detail = null
+    }
+
     fun launchQishuiRadio(mode: QishuiAccount.FeedMode, openListOnly: Boolean) {
-        if (radioPlayingBusy || loadingDetail) return
+        if (!openListOnly && radioPlayingBusy) return
         activeRadioMode = mode
+        val title = "汽水电台 · ${mode.name}"
+        if (openListOnly) {
+            detailJob?.cancel()
+            val reqId = ++detailSeq
+            val sub = buildString {
+                append("汽水音乐")
+                if (qishui.connected) append(" · ${qishui.nickname}")
+                if (mode.group.isNotBlank()) append(" · ${mode.group}")
+            }
+            detail = CloudDetailView(reqId, title, sub, emptyList(), loading = true)
+            detailJob = scope.launch {
+                val res = runCatching {
+                    appContainer.qishuiAccount.fetchFeedSongs(mode = mode, first = false, count = 20)
+                }
+                if (detail?.requestId == reqId) {
+                    detail = detail?.copy(
+                        tracks = res.getOrDefault(emptyList()),
+                        loading = false,
+                        error = res.exceptionOrNull()?.message ?: if (res.getOrDefault(emptyList()).isEmpty()) "汽水电台暂时没有返回歌曲，请稍后重试" else null,
+                    )
+                }
+            }
+            return
+        }
         scope.launch {
             radioPlayingBusy = true
             runCatching {
                 val tracks = appContainer.qishuiAccount.fetchFeedSongs(mode = mode, first = false, count = 20)
                 if (tracks.isEmpty()) throw IllegalStateException("汽水电台暂时没有返回歌曲，请稍后重试")
-                val title = "汽水电台 · ${mode.name}"
-                if (openListOnly) {
-                    val sub = buildString {
-                        append("汽水音乐")
-                        if (qishui.connected) append(" · ${qishui.nickname}")
-                        if (mode.group.isNotBlank()) append(" · ${mode.group}")
-                    }
-                    detail = CloudDetailView(title, sub, tracks)
-                } else {
-                    appContainer.playbackController.setQueue(
-                        tracks = tracks,
-                        startIndex = 0,
-                        autoPlay = true,
-                        queueTitle = title,
-                        onQueueEndLoader = {
-                            appContainer.qishuiAccount.fetchFeedSongs(mode = mode, first = false, count = 20)
-                        },
-                    )
-                    onOpenPlayer()
-                }
+                appContainer.playbackController.setQueue(
+                    tracks = tracks,
+                    startIndex = 0,
+                    autoPlay = true,
+                    queueTitle = title,
+                    onQueueEndLoader = {
+                        appContainer.qishuiAccount.fetchFeedSongs(mode = mode, first = false, count = 20)
+                    },
+                )
+                onOpenPlayer()
             }.onFailure {
                 accountError = it.message ?: "汽水电台加载失败，请稍后再试"
             }
@@ -276,11 +309,13 @@ fun CloudLibraryScreen(
     }
 
     fun openNeteaseMusic(kind: String) {
-        if (!netease.connected || loadingDetail) return
-        scope.launch {
-            loadingDetail = true
-            runCatching {
-                val tracks = when (kind) {
+        if (!netease.connected) return
+        detailJob?.cancel()
+        val reqId = ++detailSeq
+        detail = CloudDetailView(reqId, kind, "网易云音乐 · ${netease.nickname}", emptyList(), loading = true)
+        detailJob = scope.launch {
+            val res = runCatching {
+                when (kind) {
                     "每日推荐" -> appContainer.neteaseAccount.daily()
                     "私人雷达" -> appContainer.neteaseAccount.privateRadar()
                     "云盘" -> appContainer.neteaseAccount.cloudSongs()
@@ -290,18 +325,30 @@ fun CloudLibraryScreen(
                     "最近播放" -> appContainer.neteaseAccount.recentSongs()
                     else -> appContainer.neteaseAccount.heart()
                 }
-                if (tracks.isEmpty()) throw IllegalStateException("「$kind」暂无返回可播放歌曲")
-                detail = CloudDetailView(kind, "网易云音乐 · ${netease.nickname}", tracks)
-            }.onFailure { accountError = it.message ?: "加载失败，请稍后再试" }
-            loadingDetail = false
+            }
+            if (detail?.requestId == reqId) {
+                val tracks = res.getOrDefault(emptyList())
+                detail = detail?.copy(
+                    tracks = tracks,
+                    loading = false,
+                    error = res.exceptionOrNull()?.message ?: if (tracks.isEmpty()) "「$kind」暂无返回可播放歌曲" else null,
+                )
+            }
         }
     }
 
     fun openCloudSonglist(entry: CloudPlaylistEntry) {
-        if (loadingDetail) return
-        scope.launch {
-            loadingDetail = true
-            runCatching {
+        detailJob?.cancel()
+        val reqId = ++detailSeq
+        detail = CloudDetailView(
+            requestId = reqId,
+            title = entry.info.name,
+            subtitle = "${entry.account.source.cloudFullLabel()} · ${entry.account.name}",
+            tracks = emptyList(),
+            loading = true,
+        )
+        detailJob = scope.launch {
+            val res = runCatching {
                 when (entry.account.source) {
                     SourceID.QS -> appContainer.qishuiAccount.playlistTracks(
                         playlistId = entry.info.id,
@@ -311,15 +358,13 @@ fun CloudLibraryScreen(
                     else -> appContainer.neteaseAccount.playlistTracks(entry.info.id, entry.account.id)
                 }
             }
-                .onSuccess { tracks ->
-                    detail = CloudDetailView(
-                        entry.info.name,
-                        "${entry.account.source.cloudFullLabel()} · ${entry.account.name}",
-                        tracks,
-                    )
-                }
-                .onFailure { accountError = it.message ?: "歌单加载失败" }
-            loadingDetail = false
+            if (detail?.requestId == reqId) {
+                detail = detail?.copy(
+                    tracks = res.getOrDefault(emptyList()),
+                    loading = false,
+                    error = res.exceptionOrNull()?.message?.let { "歌单加载失败：$it" },
+                )
+            }
         }
     }
 
@@ -353,25 +398,35 @@ fun CloudLibraryScreen(
                     )
                 }
 
-                // 1. 汽水优先：电台最前（默认仅显示默认模式，支持展开开车/运动/助眠等场景电台）
-                if (cloudFilter == CloudFilter.All || cloudFilter == CloudFilter.Qishui) {
-                    item(key = "qishui_radio") {
-                        QishuiRadioSection(
-                            activeMode = activeRadioMode,
-                            expanded = radioExpanded,
-                            modes = radioModes,
-                            modesLoading = radioModesLoading,
-                            modesError = radioModesError,
-                            busy = radioPlayingBusy,
-                            loggedInUser = qishui.nickname.takeIf { qishui.connected },
-                            onPlayActive = { launchQishuiRadio(activeRadioMode, openListOnly = false) },
-                            onViewActiveList = { launchQishuiRadio(activeRadioMode, openListOnly = true) },
-                            onToggleExpand = { radioExpanded = !radioExpanded },
-                            onRetryModes = {
+                // 1. 顶部电台中心：横向切换「汽水电台 | 网易云电台」，无需滚到底部
+                if (cloudFilter != CloudFilter.Qq) {
+                    item(key = "radio_hub") {
+                        RadioHubSection(
+                            tab = radioTab,
+                            onSelectTab = { radioTab = it },
+                            qishuiActiveMode = activeRadioMode,
+                            qishuiExpanded = radioExpanded,
+                            qishuiModes = radioModes,
+                            qishuiModesLoading = radioModesLoading,
+                            qishuiModesError = radioModesError,
+                            qishuiBusy = radioPlayingBusy,
+                            qishuiUser = qishui.nickname.takeIf { qishui.connected },
+                            onPlayQishuiActive = { launchQishuiRadio(activeRadioMode, openListOnly = false) },
+                            onViewQishuiList = { launchQishuiRadio(activeRadioMode, openListOnly = true) },
+                            onToggleQishuiExpand = { radioExpanded = !radioExpanded },
+                            onRetryQishuiModes = {
                                 radioModesLoaded = false
                                 radioModesRetryKey += 1
                             },
-                            onSelectMode = { mode -> launchQishuiRadio(mode, openListOnly = false) },
+                            onSelectQishuiMode = { mode -> launchQishuiRadio(mode, openListOnly = false) },
+                            neteaseConnected = netease.connected,
+                            neteaseUser = netease.nickname.takeIf { netease.connected },
+                            activeNeteaseMode = activeNeteaseMode,
+                            onSelectNeteaseMode = { mode ->
+                                activeNeteaseMode = mode
+                                openNeteaseMusic(mode)
+                            },
+                            onLoginNetease = { showAccountPreview = true },
                         )
                     }
                 }
@@ -403,6 +458,11 @@ fun CloudLibraryScreen(
                                     cloudFilter = filter
                                     selectedAccount = null
                                     showAllCloud = false
+                                    when (filter) {
+                                        CloudFilter.Qishui -> radioTab = RadioHubTab.Qishui
+                                        CloudFilter.Netease, CloudFilter.NeteaseFavorites -> radioTab = RadioHubTab.Netease
+                                        else -> Unit
+                                    }
                                 },
                                 selected = cloudFilter == filter,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
@@ -505,43 +565,12 @@ fun CloudLibraryScreen(
                     }
                 }
 
-                // 3. 网易云专属功能与为你推荐（放在账号歌单之后，保持汽水电台与歌单在最前面）
+                // 3. 网易云为你推荐歌单
                 if (netease.connected &&
                     (cloudFilter == CloudFilter.All ||
                         cloudFilter == CloudFilter.Netease ||
                         cloudFilter == CloudFilter.NeteaseFavorites)
                 ) {
-                    item(key = "netease_features") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "网易云功能",
-                                color = AppColors.TextMuted,
-                                fontSize = 12.sp,
-                            )
-                            LazyRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                val features = listOf(
-                                    "每日推荐",
-                                    "私人雷达",
-                                    "私人 FM",
-                                    "心动模式",
-                                    "云盘",
-                                    "播客",
-                                    "最近播放",
-                                )
-                                items(features, key = { it }) { label ->
-                                    TvPill(
-                                        onClick = { openNeteaseMusic(label) },
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                    ) {
-                                        Text(label, fontSize = 12.sp)
-                                    }
-                                }
-                            }
-                        }
-                    }
                     item {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -612,7 +641,9 @@ fun CloudLibraryScreen(
                 title = currentDetail.title,
                 subtitle = currentDetail.subtitle,
                 tracks = currentDetail.tracks,
-                onBack = { detail = null },
+                loading = currentDetail.loading,
+                error = currentDetail.error,
+                onBack = { closeDetail() },
                 onOpenPlayer = onOpenPlayer,
             )
         }
@@ -639,20 +670,28 @@ fun CloudLibraryScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QishuiRadioSection(
-    activeMode: QishuiAccount.FeedMode,
-    expanded: Boolean,
-    modes: List<QishuiAccount.FeedMode>,
-    modesLoading: Boolean,
-    modesError: String?,
-    busy: Boolean,
-    loggedInUser: String?,
-    onPlayActive: () -> Unit,
-    onViewActiveList: () -> Unit,
-    onToggleExpand: () -> Unit,
-    onRetryModes: () -> Unit,
-    onSelectMode: (QishuiAccount.FeedMode) -> Unit,
+private fun RadioHubSection(
+    tab: RadioHubTab,
+    onSelectTab: (RadioHubTab) -> Unit,
+    qishuiActiveMode: QishuiAccount.FeedMode,
+    qishuiExpanded: Boolean,
+    qishuiModes: List<QishuiAccount.FeedMode>,
+    qishuiModesLoading: Boolean,
+    qishuiModesError: String?,
+    qishuiBusy: Boolean,
+    qishuiUser: String?,
+    onPlayQishuiActive: () -> Unit,
+    onViewQishuiList: () -> Unit,
+    onToggleQishuiExpand: () -> Unit,
+    onRetryQishuiModes: () -> Unit,
+    onSelectQishuiMode: (QishuiAccount.FeedMode) -> Unit,
+    neteaseConnected: Boolean,
+    neteaseUser: String?,
+    activeNeteaseMode: String,
+    onSelectNeteaseMode: (String) -> Unit,
+    onLoginNetease: () -> Unit,
 ) {
+    val activeAccent = if (tab == RadioHubTab.Qishui) AppColors.SourceQs else AppColors.SourceWy
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -661,39 +700,170 @@ private fun QishuiRadioSection(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        // Horizontal radio source switcher: 汽水电台 | 网易云电台
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
                 Icons.Filled.Radio,
                 contentDescription = null,
-                tint = AppColors.SourceQs,
+                tint = activeAccent,
                 modifier = Modifier.size(20.dp),
             )
-            Spacer(Modifier.width(8.dp))
+            TvPill(
+                onClick = { onSelectTab(RadioHubTab.Qishui) },
+                selected = tab == RadioHubTab.Qishui,
+                accent = AppColors.SourceQs,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text("汽水电台", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            TvPill(
+                onClick = { onSelectTab(RadioHubTab.Netease) },
+                selected = tab == RadioHubTab.Netease,
+                accent = AppColors.SourceWy,
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text("网易云电台", fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
             Text(
-                "汽水电台",
-                color = AppColors.TextPrimary,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                if (loggedInUser != null) "已登录 · $loggedInUser" else "访客推荐 · 登录后更懂你",
+                text = when (tab) {
+                    RadioHubTab.Qishui -> if (qishuiUser != null) "已登录 · $qishuiUser" else "访客推荐 · 登录后更懂你"
+                    RadioHubTab.Netease -> if (neteaseUser != null) "已登录 · $neteaseUser" else "登录后畅听私人 FM / 每日推荐 / 播客"
+                },
                 color = AppColors.TextMuted,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
             )
-            TvPill(
-                onClick = onViewActiveList,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            ) {
-                Text("查看电台曲目", fontSize = 12.sp)
+            if (tab == RadioHubTab.Qishui) {
+                TvPill(
+                    onClick = onViewQishuiList,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("查看电台曲目", fontSize = 12.sp)
+                }
             }
         }
+
+        if (tab == RadioHubTab.Netease) {
+            if (!neteaseConnected) {
+                TvFocusable(
+                    onClick = onLoginNetease,
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    container = AppColors.SourceWy.copy(alpha = 0.14f),
+                    focusedContainer = AppColors.SourceWy.copy(alpha = 0.26f),
+                    focusedScale = 1.02f,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Filled.AccountCircle,
+                            contentDescription = null,
+                            tint = AppColors.SourceWy,
+                            modifier = Modifier.size(26.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("登录网易云账号", color = AppColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Text("一键解锁私人 FM、心动模式、每日推荐、私人雷达、播客与云盘", color = AppColors.TextSecondary, fontSize = 11.sp)
+                        }
+                        Text("去登录 →", color = AppColors.SourceWy, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            } else {
+                val neteaseModes = listOf(
+                    "私人 FM" to "个性电台 · 无限发现好歌",
+                    "心动模式" to "红心收藏智能延伸推荐",
+                    "每日推荐" to "今日专属精选曲目",
+                    "私人雷达" to "探索你的听歌偏好",
+                    "播客" to "收藏的电台与有声节目",
+                    "云盘" to "个人上传云盘音乐",
+                    "最近播放" to "近期听过的歌曲记录",
+                )
+                val activeDesc = neteaseModes.firstOrNull { it.first == activeNeteaseMode }?.second
+                    ?: "点击立即进入收听"
+                TvFocusable(
+                    onClick = { onSelectNeteaseMode(activeNeteaseMode) },
+                    modifier = Modifier.fillMaxWidth().height(60.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    container = AppColors.SourceWy.copy(alpha = 0.16f),
+                    focusedContainer = AppColors.SourceWy.copy(alpha = 0.28f),
+                    focusedScale = 1.02f,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(AppColors.SourceWy.copy(alpha = 0.25f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.PlayArrow,
+                                contentDescription = null,
+                                tint = AppColors.SourceWy,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "进入 · $activeNeteaseMode",
+                                color = AppColors.TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            Text(
+                                activeDesc,
+                                color = AppColors.TextSecondary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(neteaseModes, key = { it.first }) { (label, _) ->
+                        TvPill(
+                            onClick = { onSelectNeteaseMode(label) },
+                            selected = activeNeteaseMode == label,
+                            accent = AppColors.SourceWy,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
+
+        // Qishui Radio content below (using qishui* parameters)
+        val activeMode = qishuiActiveMode
+        val expanded = qishuiExpanded
+        val modes = qishuiModes
+        val modesLoading = qishuiModesLoading
+        val modesError = qishuiModesError
+        val busy = qishuiBusy
+        val onPlayActive = onPlayQishuiActive
+        val onToggleExpand = onToggleQishuiExpand
+        val onRetryModes = onRetryQishuiModes
+        val onSelectMode = onSelectQishuiMode
 
         // Default compact bar: play current mode (defaults to 默认模式) + expand/collapse radio modes
         Row(

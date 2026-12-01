@@ -109,6 +109,7 @@ private data class NowPlayingStaticBits(
 @Composable
 private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
   val controller = appContainer.playbackController
+  val settings by appContainer.settingsStore.settings.collectAsState()
   val staticBits by androidx.compose.runtime.remember {
     controller.state
       .map { NowPlayingStaticBits(it.currentTrack, it.isPlaying, it.resolving) }
@@ -121,47 +122,70 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
   val configuration = androidx.compose.ui.platform.LocalConfiguration.current
   val screenHeight = configuration.screenHeightDp.dp
 
-  // 优化：封面尺寸精准锁定为屏幕高度的 46%（完美的黄金分割占比）
-  val coverDynamicSize = screenHeight * 0.46f
+  // 更精致的旋转黑胶唱片尺寸（占屏高 34%），把下方空间留给 4 行同步滚动歌词
+  val vinylSize = screenHeight * 0.34f
+  val contentWidth = screenHeight * 0.44f
 
   Column(
     modifier = modifier.padding(start = 0.dp, end = 8.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.Center // 保持纵向绝对居中，留白非常匀称
+    verticalArrangement = Arrangement.Center,
   ) {
-    // 自适应封面
+    // 旋转黑胶盘（点击进入全屏播放器）
     TvFocusable(
       onClick = onOpenPlayer,
-      modifier = Modifier.size(coverDynamicSize),
-      shape = RoundedCornerShape(12.dp),
+      modifier = Modifier.size(vinylSize),
+      shape = androidx.compose.foundation.shape.CircleShape,
+      container = Color.Transparent,
+      focusedContainer = Color.White.copy(alpha = 0.06f),
     ) {
-      Artwork(
-        track?.picURL,
+      com.walkman.tv.ui.player.VinylDisc(
+        picURL = track?.picURL,
+        isPlaying = staticBits.isPlaying,
+        palette = com.walkman.tv.ui.player.vinylPalette(settings.vinylColor),
         modifier = Modifier.fillMaxSize(),
-        shape = RoundedCornerShape(12.dp),
-        decodeSizePx = 512,
       )
     }
-    Spacer(Modifier.height(12.dp))
+    Spacer(Modifier.height(8.dp))
     if (track != null) {
-      Text(track.name, color = AppColors.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-      Text(track.singer, color = AppColors.TextSecondary, fontSize = 13.sp, maxLines = 1)
+      Text(
+        track.name,
+        color = AppColors.TextPrimary,
+        fontSize = 16.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.width(contentWidth),
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+      )
+      Text(
+        track.singer,
+        color = AppColors.TextSecondary,
+        fontSize = 12.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.width(contentWidth),
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+      )
       Spacer(Modifier.height(8.dp))
-      NowPlayingLyricLine(resolving = staticBits.resolving)
+      NowPlayingLyricsBlock(
+        resolving = staticBits.resolving,
+        modifier = Modifier.width(contentWidth).height(94.dp),
+      )
     } else {
       Text("暂无播放，去推荐里点歌开始吧", color = AppColors.TextSecondary, fontSize = 14.sp)
     }
 
     if (track != null) {
-      Spacer(Modifier.height(10.dp))
+      Spacer(Modifier.height(6.dp))
       NowPlayingWaveform(
         isPlaying = staticBits.isPlaying,
-        modifier = Modifier.width(coverDynamicSize).height(28.dp),
+        modifier = Modifier.width(contentWidth).height(22.dp),
       )
-      Spacer(Modifier.height(6.dp))
-      NowPlayingProgress(modifier = Modifier.width(coverDynamicSize))
+      Spacer(Modifier.height(4.dp))
+      NowPlayingProgress(modifier = Modifier.width(contentWidth))
     }
-    Spacer(Modifier.height(14.dp))
+    Spacer(Modifier.height(10.dp))
     // 底部控制按钮
     Row(
       modifier = Modifier.fillMaxWidth(),
@@ -178,15 +202,54 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
 }
 
 @Composable
-private fun NowPlayingLyricLine(resolving: Boolean) {
+private fun NowPlayingLyricsBlock(resolving: Boolean, modifier: Modifier = Modifier) {
   val controller = appContainer.playbackController
   val lyrics by controller.lyrics.collectAsState()
   val positionMs by androidx.compose.runtime.remember {
     controller.state.map { it.positionMs }.distinctUntilChanged()
   }.collectAsState(initial = controller.state.value.positionMs)
-  val active = LyricParser.activeIndex(positionMs / 1000.0, lyrics)
-  val line = lyrics.getOrNull(active)?.text ?: if (resolving) "解析中…" else ""
-  Text(line, color = AppColors.LyricIdle, fontSize = 13.sp, maxLines = 1)
+
+  Box(modifier = modifier, contentAlignment = Alignment.Center) {
+    if (lyrics.isEmpty()) {
+      Text(
+        text = if (resolving) "正在加载歌曲与歌词…" else "暂无歌词",
+        color = AppColors.TextMuted,
+        fontSize = 12.sp,
+        maxLines = 1,
+      )
+      return@Box
+    }
+    val active = LyricParser.activeIndex(positionMs / 1000.0, lyrics)
+    val startIdx = when {
+      active <= 0 -> 0
+      active >= lyrics.size - 2 -> (lyrics.size - 4).coerceAtLeast(0)
+      else -> active - 1
+    }
+    val endExclusive = (startIdx + 4).coerceAtMost(lyrics.size)
+    Column(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
+    ) {
+      for (i in startIdx until endExclusive) {
+        val isCurrent = i == active || (active < 0 && i == 0)
+        Text(
+          text = lyrics[i].text,
+          color = when {
+            isCurrent -> AppColors.AccentGreen
+            kotlin.math.abs(i - active.coerceAtLeast(0)) == 1 -> AppColors.TextSecondary
+            else -> AppColors.TextMuted.copy(alpha = 0.72f)
+          },
+          fontSize = if (isCurrent) 14.sp else 12.sp,
+          fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    }
+  }
 }
 
 @Composable
@@ -259,7 +322,14 @@ private fun CircleControl(icon: androidx.compose.ui.graphics.vector.ImageVector,
 
 // ============== 右侧推荐内容 =====================================================
 
-private data class DetailView(val title: String, val subtitle: String?, val tracks: List<com.walkman.tv.data.model.Track>)
+private data class DetailView(
+  val requestId: Long,
+  val title: String,
+  val subtitle: String?,
+  val tracks: List<com.walkman.tv.data.model.Track>,
+  val loading: Boolean = false,
+  val error: String? = null,
+)
 
 @Composable
 private fun RecommendGrid(
@@ -271,7 +341,8 @@ private fun RecommendGrid(
   val home by appContainer.homeStore.state.collectAsState()
   val scope = androidx.compose.runtime.rememberCoroutineScope()
   var detail by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<DetailView?>(null) }
-  var loadingDetail by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+  var detailJob by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<kotlinx.coroutines.Job?>(null) }
+  var detailSeq by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(0L) }
   val publicListState = rememberLazyListState()
 
   androidx.compose.runtime.LaunchedEffect(settings.homeSources) {
@@ -280,33 +351,57 @@ private fun RecommendGrid(
 
   val activeLabel = home.sources.joinToString(" · ") { it.displayName }
 
+  fun closeDetail() {
+    detailJob?.cancel()
+    detailJob = null
+    detail = null
+  }
+
   fun openSonglist(info: com.walkman.tv.data.model.SonglistInfo) {
-    if (loadingDetail) return
-    scope.launch {
-      loadingDetail = true
+    detailJob?.cancel()
+    val reqId = ++detailSeq
+    val sub = info.author.takeIf { it.isNotBlank() } ?: info.source.displayName
+    // Instant transition to the preload page; fetch tracks in the background and refresh in place.
+    detail = DetailView(
+      requestId = reqId,
+      title = info.name,
+      subtitle = sub,
+      tracks = emptyList(),
+      loading = true,
+    )
+    detailJob = scope.launch {
       val svc = appContainer.songlists.serviceFor(info.source)
-      val d = runCatching { svc?.fetchDetail(info) }.getOrNull()
-      detail = DetailView(
-        title = info.name,
-        subtitle = info.author.takeIf { it.isNotBlank() } ?: info.source.displayName,
-        tracks = d?.tracks ?: emptyList(),
-      )
-      loadingDetail = false
+      val res = runCatching { svc?.fetchDetail(info)?.tracks ?: emptyList() }
+      if (detail?.requestId == reqId) {
+        detail = detail?.copy(
+          tracks = res.getOrDefault(emptyList()),
+          loading = false,
+          error = res.exceptionOrNull()?.message?.let { "加载失败：$it" },
+        )
+      }
     }
   }
 
   fun openBoard(board: com.walkman.tv.data.model.BoardInfo) {
-    if (loadingDetail) return
-    scope.launch {
-      loadingDetail = true
+    detailJob?.cancel()
+    val reqId = ++detailSeq
+    detail = DetailView(
+      requestId = reqId,
+      title = board.name,
+      subtitle = board.source.displayName,
+      tracks = emptyList(),
+      loading = true,
+    )
+    detailJob = scope.launch {
       val svc = appContainer.boards.serviceFor(board.source)
-      val tracks = runCatching { svc?.fetchTracks(board.bangid, 1) ?: emptyList() }.getOrDefault(emptyList())
-      detail = DetailView(
-        title = board.name,
-        subtitle = board.source.displayName,
-        tracks = tracks,
-      )
-      loadingDetail = false
+      val res = runCatching { svc?.fetchTracks(board.bangid, 1) ?: emptyList() }
+      if (detail?.requestId == reqId) {
+        detail = detail?.copy(
+          tracks = res.getOrDefault(emptyList()),
+          loading = false,
+          error = res.exceptionOrNull()?.message?.let { "加载失败：$it" },
+        )
+      }
     }
   }
 
@@ -366,7 +461,9 @@ private fun RecommendGrid(
         title = currentDetail.title,
         subtitle = currentDetail.subtitle,
         tracks = currentDetail.tracks,
-        onBack = { detail = null },
+        loading = currentDetail.loading,
+        error = currentDetail.error,
+        onBack = { closeDetail() },
         onOpenPlayer = onOpenPlayer,
       )
     }

@@ -135,11 +135,14 @@ fun SonglistScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
                                 subtitle = sl.playCount?.let { "▶ $it" },
                             ) {
                                 lastClickedId = sl.id
+                                detail = sl to emptyList()
+                                loadingDetail = true
                                 scope.launch {
-                                    loadingDetail = true
                                     val d = fetchOr(null) { service?.fetchDetail(sl) }
-                                    detail = sl to (d?.tracks ?: emptyList())
-                                    loadingDetail = false
+                                    if (detail?.first?.id == sl.id) {
+                                        detail = sl to (d?.tracks ?: emptyList())
+                                        loadingDetail = false
+                                    }
                                 }
                             }
                         }
@@ -153,7 +156,11 @@ fun SonglistScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
                 title = info.name,
                 subtitle = info.author.takeIf { it.isNotBlank() },
                 tracks = tracks,
-                onBack = { detail = null },
+                loading = loadingDetail,
+                onBack = {
+                    loadingDetail = false
+                    detail = null
+                },
                 onOpenPlayer = onOpenPlayer,
             )
         }
