@@ -122,9 +122,9 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
   val configuration = androidx.compose.ui.platform.LocalConfiguration.current
   val screenHeight = configuration.screenHeightDp.dp
 
-  // 更精致的旋转黑胶唱片尺寸（占屏高 34%），把下方空间留给 4 行同步滚动歌词
-  val vinylSize = screenHeight * 0.34f
-  val contentWidth = screenHeight * 0.44f
+  // 旋转黑胶唱片尺寸（占屏高 44%，内部盘面约占 37%），视觉饱满同时保留下方 4 行同步滚动歌词
+  val vinylSize = screenHeight * 0.44f
+  val contentWidth = screenHeight * 0.46f
 
   Column(
     modifier = modifier.padding(start = 0.dp, end = 8.dp),
@@ -146,7 +146,7 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
         modifier = Modifier.fillMaxSize(),
       )
     }
-    Spacer(Modifier.height(8.dp))
+    Spacer(Modifier.height(4.dp))
     if (track != null) {
       Text(
         track.name,
@@ -167,25 +167,25 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
         modifier = Modifier.width(contentWidth),
         textAlign = androidx.compose.ui.text.style.TextAlign.Center,
       )
-      Spacer(Modifier.height(8.dp))
+      Spacer(Modifier.height(6.dp))
       NowPlayingLyricsBlock(
         resolving = staticBits.resolving,
-        modifier = Modifier.width(contentWidth).height(94.dp),
+        modifier = Modifier.width(contentWidth).height(86.dp),
       )
     } else {
       Text("暂无播放，去推荐里点歌开始吧", color = AppColors.TextSecondary, fontSize = 14.sp)
     }
 
     if (track != null) {
-      Spacer(Modifier.height(6.dp))
+      Spacer(Modifier.height(4.dp))
       NowPlayingWaveform(
         isPlaying = staticBits.isPlaying,
-        modifier = Modifier.width(contentWidth).height(22.dp),
+        modifier = Modifier.width(contentWidth).height(20.dp),
       )
       Spacer(Modifier.height(4.dp))
       NowPlayingProgress(modifier = Modifier.width(contentWidth))
     }
-    Spacer(Modifier.height(10.dp))
+    Spacer(Modifier.height(8.dp))
     // 底部控制按钮
     Row(
       modifier = Modifier.fillMaxWidth(),

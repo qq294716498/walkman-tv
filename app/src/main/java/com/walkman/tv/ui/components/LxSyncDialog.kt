@@ -128,7 +128,7 @@ fun LxSyncDialog(onDismiss: () -> Unit) {
             OutlinedTextField(
                 value = serverUrl,
                 onValueChange = { serverUrl = it },
-                label = { Text("服务器地址（如 http://192.168.1.10:9527 或 https://域名）") },
+                label = { androidx.compose.material3.Text("服务器地址（如 http://192.168.1.10:9527 或 https://域名）") },
                 singleLine = true,
                 colors = fieldColors,
                 modifier = Modifier
@@ -139,7 +139,7 @@ fun LxSyncDialog(onDismiss: () -> Unit) {
             OutlinedTextField(
                 value = authCode,
                 onValueChange = { authCode = it },
-                label = { Text("同步密码（首次连接必填，已连接可留空）") },
+                label = { androidx.compose.material3.Text("同步密码（首次连接必填，已连接可留空）") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 colors = fieldColors,
