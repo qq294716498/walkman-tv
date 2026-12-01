@@ -11,6 +11,10 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-Compose%20for%20TV-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square)](LICENSE)
 
+<br />
+
+<img src="docs/images/discover-home.png" alt="好听-TV 发现音乐首页" width="100%" />
+
 </div>
 
 ---
@@ -25,6 +29,10 @@
 
 ### 1. Folia 沉浸式 GPU 动态歌词舞台（专为电视 GPU 深度调优）
 
+<p align="center">
+  <img src="docs/images/folia-lumiere.png" alt="Folia 绘光 Lumiere 动态歌词舞台 · Master FLAC 24bit/96kHz" width="95%" />
+</p>
+
 - **丰富的歌词风格**：播放器内直接打开「歌词样式工坊」，支持原生「经典」「类苹果（60fps 像素扫光 + 旋转黑胶盘）」与 **18 套 Folia WebGL2 / PixiJS / Three.js 动态舞台模板**、**6 种流动背景**、字体族、字号倍率、律动强度、日间模式与随机切换。
 - **针对电视芯片（如 Mali-G52）专项优化**：
   - 提供直观的 **480P 极速 / 720P 流畅 / 1080P 标准（默认） / 2K 超清** 分辨率预设，**同步缩放前景歌词与动态背景着色器**；
@@ -34,6 +42,11 @@
   - 根布局隔离 1Hz 进度心跳，隐藏控件时外层 Compose 零多余重组。
 
 ### 2. 多平台云音乐与横向电台中心
+
+<p align="center">
+  <img src="docs/images/qishui-radio.png" alt="汽水电台与场景模式" width="49%" />
+  <img src="docs/images/cloud-accounts.png" alt="汽水 / 网易云 / QQ音乐 多账号管理" width="49%" />
+</p>
 
 - **顶部横向电台切换**：在「登录歌单」页顶部支持 **「汽水电台 | 网易云电台」** 横向标签切换，无需滚到底部即可直达。
 - **汽水音乐（抖音体系）**：支持车机 OpenSDK 扫码登录、私人歌单与**汽水电台无限续播**（默认模式、熟悉模式、新鲜探索及全部场景/情绪电台，队列播完自动续载下一批 20 首）。
