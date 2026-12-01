@@ -73,6 +73,84 @@ class AudioSpecProbe(private val http: OkHttpClient) {
             .getOrDefault(VerifyResult(false, null))
     }
 
+    /**
+     * Download a remote higher-quality audio stream completely to [destFile] in the background
+     * so switching ExoPlayer to the local file URI is instant with zero network rebuffering.
+     * Supports cooperative coroutine cancellation and cleans up partial files on failure/cancel.
+     */
+    suspend fun preloadToFile(
+        url: String,
+        destFile: File,
+        maxBytes: Long = 120L * 1024 * 1024,
+    ): VerifyResult = withContext(Dispatchers.IO) {
+        if (!url.startsWith("http")) {
+            return@withContext VerifyResult(playable = true, spec = probe(url))
+        }
+        val partFile = File(destFile.parentFile, "${destFile.name}.part")
+        var call: okhttp3.Call? = null
+        try {
+            destFile.parentFile?.mkdirs()
+            if (partFile.exists()) partFile.delete()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", UA)
+                .build()
+            val client = http.newBuilder()
+                .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            call = client.newCall(req)
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext VerifyResult(false, null)
+                val ct = resp.header("Content-Type").orEmpty().lowercase()
+                if (ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain")) {
+                    return@withContext VerifyResult(false, null)
+                }
+                val contentLength = resp.body?.contentLength() ?: -1L
+                if (contentLength > maxBytes) return@withContext VerifyResult(false, null)
+                val input = resp.body?.byteStream() ?: return@withContext VerifyResult(false, null)
+                val headerBuf = ByteArray(65_536)
+                var headerFilled = 0
+                var totalBytes = 0L
+                val buf = ByteArray(32_768)
+                partFile.outputStream().use { out ->
+                    while (true) {
+                        if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive!!) {
+                            call.cancel()
+                            return@withContext VerifyResult(false, null)
+                        }
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        totalBytes += n
+                        if (totalBytes > maxBytes) return@withContext VerifyResult(false, null)
+                        out.write(buf, 0, n)
+                        if (headerFilled < headerBuf.size) {
+                            val copyLen = minOf(n, headerBuf.size - headerFilled)
+                            System.arraycopy(buf, 0, headerBuf, headerFilled, copyLen)
+                            headerFilled += copyLen
+                        }
+                    }
+                }
+                if (totalBytes < 16_384L) return@withContext VerifyResult(false, null)
+                if (destFile.exists()) destFile.delete()
+                if (!partFile.renameTo(destFile)) return@withContext VerifyResult(false, null)
+                val headerSlice = if (headerFilled == headerBuf.size) headerBuf else headerBuf.copyOf(headerFilled)
+                val spec = runCatching { parse(headerSlice, destFile.absolutePath) }.getOrNull()
+                VerifyResult(playable = true, spec = spec)
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            call?.cancel()
+            runCatching { partFile.delete() }
+            runCatching { destFile.delete() }
+            throw e
+        } catch (e: Throwable) {
+            Log.d(TAG, "preloadToFile failed for $url: ${e.message}")
+            runCatching { partFile.delete() }
+            runCatching { destFile.delete() }
+            VerifyResult(false, null)
+        }
+    }
+
     // MARK: - Bytes -------------------------------------------------------------------------
 
     private fun fetchRemote(url: String, count: Int): ByteArray? {

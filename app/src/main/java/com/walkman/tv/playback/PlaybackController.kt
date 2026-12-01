@@ -64,6 +64,7 @@ class PlaybackController(
     private val sources: SourceManager,
     private val lyricsFetcher: LyricsFetcher,
     private val audioSpecProbe: AudioSpecProbe? = null,
+    private val cacheStore: PlaybackCacheStore? = null,
 ) {
     /**
      * Real-time audio level (0..1), smoothed by the audio thread inside [AudioLevelProcessor].
@@ -177,11 +178,23 @@ class PlaybackController(
                 .setBufferDurationsMs(
                     /* minBufferMs = */ 30_000,
                     /* maxBufferMs = */ 60_000,
-                    /* bufferForPlaybackMs = */ 3_000,
-                    /* bufferForPlaybackAfterRebufferMs = */ 5_000,
+                    /* bufferForPlaybackMs = */ 1_500,
+                    /* bufferForPlaybackAfterRebufferMs = */ 2_500,
                 )
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
+
+            // Allow http <-> https 302 redirects (common across Kuwo/NetEase/QQ/Qishui CDNs),
+            // send a standard browser UA so strict CDNs don't stall/reject ExoPlayer's default UA,
+            // and bound connect/read timeouts so dead streams never hang indefinitely at 00:00.
+            val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(12_000)
+                .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+            val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                androidx.media3.datasource.DefaultDataSource.Factory(appContext, httpDataSourceFactory),
+            )
 
             // Prefer bundled FLAC/OPUS/VORBIS extension renderers over MediaCodec; pipe audio at
             // float precision so 24-bit sources don't get prematurely truncated to 16-bit PCM.
@@ -229,6 +242,7 @@ class PlaybackController(
             // RenderersFactory) overload is ambiguous with Builder(Context, MediaSource.Factory).
             val player = ExoPlayer.Builder(appContext)
                 .setRenderersFactory(renderersFactory)
+                .setMediaSourceFactory(mediaSourceFactory)
                 .setLoadControl(loadControl)
                 .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
                 .setHandleAudioBecomingNoisy(true)
@@ -282,17 +296,57 @@ class PlaybackController(
 
     private var resolveJob: Job? = null
     private var qualityUpgradeJob: Job? = null
+    private var cacheJob: Job? = null
+    private var stallWatchdogJob: Job? = null
+
+    private fun armStallWatchdog() {
+        stallWatchdogJob?.cancel()
+        if (_state.value.isMv || !player.playWhenReady) return
+        val track = _state.value.currentTrack ?: return
+        val startPos = player.currentPosition.coerceAtLeast(0L)
+        val trackId = track.id
+        stallWatchdogJob = scope.launch {
+            delay(10_000L)
+            if (_state.value.currentTrack?.id != trackId || _state.value.isMv) return@launch
+            if (!player.playWhenReady) return@launch
+            val stillBuffering = player.playbackState == Player.STATE_BUFFERING
+            val stuckAtStart = player.currentPosition.coerceAtLeast(0L) == startPos && !player.isPlaying
+            if (!stillBuffering && !stuckAtStart) return@launch
+
+            val current = lastAttemptedQuality
+            if (current != null && current != Quality.K128) {
+                val full = Quality.orderedHighToLow
+                val idx = full.indexOf(current)
+                val below = if (idx >= 0 && idx + 1 < full.size) full[idx + 1] else Quality.K128
+                android.util.Log.w("PlaybackController", "stream stalled @ ${current.key}; stepping down to ${below.key}")
+                _state.value = _state.value.copy(
+                    warning = "${current.displayName} 缓冲超时，已自动降档至 ${below.displayName}",
+                )
+                networkRetryCount = 0
+                playAt(_state.value.index, qualityCap = below, resumePositionMs = startPos)
+            } else {
+                android.util.Log.w("PlaybackController", "stream stalled on ${track.name}; skipping")
+                failAndAdvance("缓冲超时")
+            }
+        }
+    }
 
     init {
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.value = _state.value.copy(isPlaying = isPlaying)
+                if (isPlaying) stallWatchdogJob?.cancel()
                 // Pause: drop the audio level immediately so the waveform settles instead
                 // of holding whatever amplitude the last decoded chunk reported.
                 if (!isPlaying) _audioLevel.value = 0f
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_BUFFERING && player.playWhenReady) {
+                    armStallWatchdog()
+                } else {
+                    stallWatchdogJob?.cancel()
+                }
                 if (playbackState == Player.STATE_ENDED) {
                     if (_state.value.isMv) exitMv() else handleEnded()
                 }
@@ -473,12 +527,22 @@ class PlaybackController(
         resolveJob?.cancel()
         qualityUpgradeJob?.cancel()
         qualityUpgradeJob = null
+        cacheJob?.cancel()
+        cacheJob = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
         resolveJob = scope.launch {
             // Local fast-path: downloaded tracks + SAF-imported tracks skip the online cascade.
             // localUrlResolver is set up at AppContainer init time.
             val localUrl = runCatching { localUrlResolver?.invoke(track) }.getOrNull()
-            val resolved = if (localUrl != null) {
-                Result.success(
+            // App-private playback cache fast-path (when user didn't explicitly switch quality).
+            val cached = if (localUrl == null && qualityCap == null) {
+                runCatching { cacheStore?.findCached(track) }.getOrNull()
+            } else {
+                null
+            }
+            val resolved = when {
+                localUrl != null -> Result.success(
                     ResolvedTrack(
                         url = localUrl,
                         origin = ResolveOrigin.LocalFile,
@@ -486,10 +550,18 @@ class PlaybackController(
                         warning = null,
                     ),
                 )
-            } else {
-                runCatching { sources.resolveMusicURL(track, effectivePreferred) }
+                cached != null -> Result.success(
+                    ResolvedTrack(
+                        url = android.net.Uri.fromFile(cached.file).toString(),
+                        origin = ResolveOrigin.LocalFile,
+                        quality = cached.quality,
+                        warning = null,
+                    ),
+                )
+                else -> runCatching { sources.resolveMusicURL(track, effectivePreferred) }
             }
-            runCatching { playResolvedOrFail(track, resolved, resumePositionMs, preferredQuality) }
+            val isFromCache = localUrl == null && cached != null
+            runCatching { playResolvedOrFail(track, resolved, resumePositionMs, preferredQuality, isFromCache) }
                 .onFailure { e ->
                     android.util.Log.e("PlaybackController", "playAt crashed", e)
                     failAndAdvance(e.message ?: e::class.simpleName ?: "播放出错")
@@ -502,6 +574,7 @@ class PlaybackController(
         resolved: Result<ResolvedTrack>,
         resumePositionMs: Long = 0L,
         targetQualityForUpgrade: Quality = preferredQuality,
+        isFromCache: Boolean = false,
     ) {
         resolved.onSuccess { r ->
                 val item = buildMediaItem(track, r.url)
@@ -541,14 +614,23 @@ class PlaybackController(
                 _state.value = _state.value.copy(
                     resolving = false,
                     warning = r.warning,
-                    originLabel = r.origin.label,
+                    originLabel = if (isFromCache) "本地缓存" else r.origin.label,
                     quality = r.quality,
                 )
                 onTrackStarted?.invoke(track)
-                // If playback had to downgrade below preferred quality, keep playing immediately
-                // while silently searching other platforms for a higher-quality same-title stream
-                // and switching seamlessly at the current playback timestamp.
-                if (r.origin != ResolveOrigin.LocalFile && Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)) {
+
+                // Cache every listened online track into app-private cacheDir in the background
+                // so future plays are instant and cache vanishes cleanly on uninstall.
+                if (r.url.startsWith("http")) {
+                    scheduleBackgroundTrackCache(track, r.url, r.quality)
+                }
+
+                // If playback had to downgrade below preferred quality (including lower-tier cache),
+                // keep playing immediately while silently searching other platforms for a higher-quality
+                // same-title + same-artist stream, fully preloading it, and switching seamlessly.
+                val canUpgrade = (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
+                    Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)
+                if (canUpgrade) {
                     scheduleBackgroundQualityUpgrade(track, targetQualityForUpgrade, r)
                 }
                 // (lyrics already loaded in playAt when the track switched)
@@ -570,6 +652,33 @@ class PlaybackController(
                     .build(),
             )
             .build()
+
+    private fun preloadCacheDir(): java.io.File = java.io.File(appContext.cacheDir, "upgrade_preload")
+
+    private fun clearOldPreloadFiles(keepName: String? = null) {
+        runCatching {
+            preloadCacheDir().listFiles()?.forEach { f ->
+                if (keepName == null || f.name != keepName) f.delete()
+            }
+        }
+    }
+
+    private fun scheduleBackgroundTrackCache(track: Track, url: String, quality: Quality) {
+        val store = cacheStore ?: return
+        val probe = audioSpecProbe ?: return
+        cacheJob?.cancel()
+        cacheJob = scope.launch {
+            delay(1_200)
+            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+            val existing = store.findCached(track)
+            if (existing != null && Quality.rank(existing.quality) <= Quality.rank(quality)) return@launch
+            val destFile = store.targetFileFor(track)
+            val result = probe.preloadToFile(url, destFile)
+            if (result.playable && destFile.exists()) {
+                store.commit(track, quality)
+            }
+        }
+    }
 
     private fun scheduleBackgroundQualityUpgrade(
         track: Track,
@@ -594,21 +703,42 @@ class PlaybackController(
 
             if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
 
-            // Pre-verify the higher-quality URL is genuinely playable and warm up the connection
-            // + extract its AudioSpec before touching the active ExoPlayer instance.
-            val verify = audioSpecProbe?.verifyPlayableAndProbe(upgrade.url)
-            if (verify != null && !verify.playable) return@launch
+            // Fully preload the higher-quality stream into local cache BEFORE switching ExoPlayer,
+            // so switching to the local file URI is instant with zero network rebuffer stall.
+            val probe = audioSpecProbe ?: return@launch
+            cacheJob?.cancel()
+            val store = cacheStore
+            val localFile = if (store != null) {
+                store.targetFileFor(track)
+            } else {
+                val fileName = "up_${System.currentTimeMillis()}_${track.id.hashCode().toUInt()}.audio"
+                clearOldPreloadFiles(keepName = fileName)
+                java.io.File(preloadCacheDir(), fileName)
+            }
 
-            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+            val preloadResult = probe.preloadToFile(upgrade.url, localFile)
+            if (!preloadResult.playable || !localFile.exists()) {
+                if (store == null) runCatching { localFile.delete() }
+                return@launch
+            }
+            if (store != null) {
+                store.commit(track, upgrade.quality)
+            }
+
+            if (_state.value.currentTrack?.id != track.id || _state.value.isMv) {
+                if (store == null) runCatching { localFile.delete() }
+                return@launch
+            }
 
             val resumePos = player.currentPosition.coerceAtLeast(0L)
             val wasPlaying = player.playWhenReady
-            val upgradeItem = buildMediaItem(track, upgrade.url)
+            val localUri = android.net.Uri.fromFile(localFile).toString()
+            val upgradeItem = buildMediaItem(track, localUri)
             lastAttemptedQuality = upgrade.quality
             networkRetryCount = 0
-            probingUrl = upgrade.url
+            probingUrl = localUri
             probeJob?.cancel()
-            _audioSpec.value = verify?.spec
+            _audioSpec.value = preloadResult.spec
             player.setMediaItem(upgradeItem, resumePos)
             player.prepare()
             player.playWhenReady = wasPlaying
@@ -773,6 +903,10 @@ class PlaybackController(
         resolveJob?.cancel()
         qualityUpgradeJob?.cancel()
         qualityUpgradeJob = null
+        cacheJob?.cancel()
+        cacheJob = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
         queueEndLoadJob?.cancel()
         queueEndLoadJob = null
         onQueueEndLoader = null
@@ -789,6 +923,10 @@ class PlaybackController(
         resolveJob?.cancel()
         qualityUpgradeJob?.cancel()
         qualityUpgradeJob = null
+        cacheJob?.cancel()
+        cacheJob = null
+        stallWatchdogJob?.cancel()
+        stallWatchdogJob = null
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.playWhenReady = true
@@ -851,6 +989,9 @@ class PlaybackController(
     fun release() {
         resolveJob?.cancel()
         qualityUpgradeJob?.cancel()
+        cacheJob?.cancel()
+        stallWatchdogJob?.cancel()
+        clearOldPreloadFiles()
         player.release()
     }
 

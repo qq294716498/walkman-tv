@@ -360,6 +360,58 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             )
         }
 
+        Section("本地播放缓存") {
+            var cacheStats by remember { mutableStateOf<com.walkman.tv.playback.PlaybackCacheStore.CacheStats?>(null) }
+            var clearingCache by remember { mutableStateOf(false) }
+            var cacheClearedHint by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(Unit) {
+                cacheStats = appContainer.playbackCacheStore.stats()
+            }
+            val stats = cacheStats
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (stats == null) {
+                            "正在统计本地缓存…"
+                        } else {
+                            "已缓存 ${stats.trackCount} 首 · ${com.walkman.tv.playback.PlaybackCacheStore.formatBytes(stats.totalBytes)}"
+                        },
+                        color = AppColors.TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "所有听过的歌曲会自动缓存在应用私有目录（上限 2 GB，再次播放秒开不卡顿；卸载应用时自动清除）。",
+                        color = AppColors.TextMuted,
+                        fontSize = 11.sp,
+                    )
+                    cacheClearedHint?.let { hint ->
+                        Spacer(Modifier.height(4.dp))
+                        Text(hint, color = AppColors.AccentGreen, fontSize = 11.sp)
+                    }
+                }
+                TvPill(
+                    onClick = {
+                        if (clearingCache) return@TvPill
+                        scope.launch {
+                            clearingCache = true
+                            cacheStats = appContainer.playbackCacheStore.clearAll()
+                            cacheClearedHint = "已清除全部本地播放缓存"
+                            clearingCache = false
+                        }
+                    },
+                    accent = AppColors.Danger,
+                ) {
+                    Text(if (clearingCache) "清理中…" else "清除本地缓存", fontSize = 13.sp)
+                }
+            }
+        }
+
         Section("下载目录") {
             val roots = remember { appContainer.downloadStore.availableRoots() }
             val treeUriStr = settings.customDownloadTreeUri

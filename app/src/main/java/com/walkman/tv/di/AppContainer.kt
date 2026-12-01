@@ -129,6 +129,10 @@ class AppContainer(val appContext: Context) {
         )
     }
 
+    val playbackCacheStore: com.walkman.tv.playback.PlaybackCacheStore by lazy {
+        com.walkman.tv.playback.PlaybackCacheStore(appContext)
+    }
+
     /** Process-lived scope used for operations that mustn't be cancelled by a UI navigation
      *  (e.g. settings → script delete). Public so screens can opt into it explicitly. */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -140,6 +144,7 @@ class AppContainer(val appContext: Context) {
                 sourceManager,
                 lyricsFetcher,
                 com.walkman.tv.playback.AudioSpecProbe(httpClient),
+                playbackCacheStore,
             )
             playbackController.onTrackStarted = { track ->
                 appScope.launch { libraryStore.recordHistory(track) }
