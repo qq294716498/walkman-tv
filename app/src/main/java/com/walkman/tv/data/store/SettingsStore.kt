@@ -174,6 +174,8 @@ data class Settings(
     val lyricSize: LyricSize = LyricSize.STANDARD,
     val lyricStyle: LyricStyle = LyricStyle.APPLE,
     val vinylColor: VinylColor = VinylColor.BLACK,
+    /** Home left NowPlaying panel cover style: false = rounded rectangle cover (default), true = spinning vinyl disc. */
+    val homeCoverVinyl: Boolean = false,
     val themeColor: ThemeColor = ThemeColor.BLUE,
     /** AI / Smart ambient theme: dynamically adapts player backdrop, waveform, and lyric glow
      *  to each song's cover palette and lyric mood. */

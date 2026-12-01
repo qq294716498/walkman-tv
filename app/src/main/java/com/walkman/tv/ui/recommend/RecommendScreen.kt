@@ -122,8 +122,9 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
   val configuration = androidx.compose.ui.platform.LocalConfiguration.current
   val screenHeight = configuration.screenHeightDp.dp
 
-  // 旋转黑胶唱片尺寸（占屏高 44%，内部盘面约占 37%），视觉饱满同时保留下方 4 行同步滚动歌词
-  val vinylSize = screenHeight * 0.44f
+  // 默认使用圆角矩形封面图（占屏高 36%），在设置里开启「旋转黑胶盘」时切换为旋转黑胶（44%），下方保留 4 行同步滚动歌词
+  val useVinyl = settings.homeCoverVinyl
+  val coverSize = if (useVinyl) screenHeight * 0.44f else screenHeight * 0.36f
   val contentWidth = screenHeight * 0.46f
 
   Column(
@@ -131,22 +132,38 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.Center,
   ) {
-    // 旋转黑胶盘（点击进入全屏播放器）
-    TvFocusable(
-      onClick = onOpenPlayer,
-      modifier = Modifier.size(vinylSize),
-      shape = androidx.compose.foundation.shape.CircleShape,
-      container = Color.Transparent,
-      focusedContainer = Color.White.copy(alpha = 0.06f),
-    ) {
-      com.walkman.tv.ui.player.VinylDisc(
-        picURL = track?.picURL,
-        isPlaying = staticBits.isPlaying,
-        palette = com.walkman.tv.ui.player.vinylPalette(settings.vinylColor),
-        modifier = Modifier.fillMaxSize(),
-      )
+    if (useVinyl) {
+      // 旋转黑胶盘（点击进入全屏播放器）
+      TvFocusable(
+        onClick = onOpenPlayer,
+        modifier = Modifier.size(coverSize),
+        shape = androidx.compose.foundation.shape.CircleShape,
+        container = Color.Transparent,
+        focusedContainer = Color.White.copy(alpha = 0.06f),
+      ) {
+        com.walkman.tv.ui.player.VinylDisc(
+          picURL = track?.picURL,
+          isPlaying = staticBits.isPlaying,
+          palette = com.walkman.tv.ui.player.vinylPalette(settings.vinylColor),
+          modifier = Modifier.fillMaxSize(),
+        )
+      }
+    } else {
+      // 圆角矩形封面图（默认，点击进入全屏播放器）
+      TvFocusable(
+        onClick = onOpenPlayer,
+        modifier = Modifier.size(coverSize),
+        shape = RoundedCornerShape(14.dp),
+      ) {
+        Artwork(
+          track?.picURL,
+          modifier = Modifier.fillMaxSize(),
+          shape = RoundedCornerShape(14.dp),
+          decodeSizePx = 512,
+        )
+      }
     }
-    Spacer(Modifier.height(4.dp))
+    Spacer(Modifier.height(if (useVinyl) 4.dp else 10.dp))
     if (track != null) {
       Text(
         track.name,

@@ -308,6 +308,23 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             }
         }
 
+        Section("首页封面样式") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TvPill(
+                    onClick = { scope.launch { appContainer.settingsStore.update { it.copy(homeCoverVinyl = false) } } },
+                    selected = !settings.homeCoverVinyl,
+                ) {
+                    Text("圆角封面（默认）", fontSize = 13.sp)
+                }
+                TvPill(
+                    onClick = { scope.launch { appContainer.settingsStore.update { it.copy(homeCoverVinyl = true) } } },
+                    selected = settings.homeCoverVinyl,
+                ) {
+                    Text("旋转黑胶盘", fontSize = 13.sp)
+                }
+            }
+        }
+
         Section("黑胶颜色") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 com.walkman.tv.data.store.VinylColor.entries.forEach { color ->
