@@ -187,45 +187,30 @@ class SourceManager(
     }
 
     /**
-     * Build a compact quality probe list (at most 4 tiers) to avoid hammering rate-limited
-     * LX source servers with 8 sequential probes per candidate.
+     * Build the quality probe list from [preferred] down to 128k, keeping only tiers the script
+     * actually declares support for (or the standard ladder when the script leaves qualities empty).
      *
-     * - If [trackQs] is known and has no lossless tier, skip extended/lossless probes entirely.
-     * - When [preferred] is an extended tier (MASTER/ATMOS_PLUS/ATMOS/HIRES), try [preferred]
-     *   once and then jump straight to FLAC → 320k → 128k instead of probing every extended tier.
+     * Never skip intermediate high-res tiers (ATMOS_PLUS / ATMOS / HIRES / FLAC24) when falling
+     * down from MASTER, and never skip lossless/extended tiers solely because catalog metadata
+     * omitted them — many platform search/playlist APIs only advertise 128k/320k even when the
+     * custom script can resolve Master / Hi-Res / FLAC.
      */
     private fun compactProbeTiers(
         preferred: Quality,
-        trackQs: Set<Quality>,
+        @Suppress("UNUSED_PARAMETER") trackQs: Set<Quality>,
         scriptQs: Set<Quality>,
     ): List<Quality> {
         fun scriptSupports(q: Quality): Boolean =
             q == Quality.K128 || scriptQs.isEmpty() || q in scriptQs
 
-        val hasLosslessMeta = trackQs.isEmpty() ||
-            Quality.FLAC in trackQs ||
-            Quality.FLAC24 in trackQs ||
-            trackQs.any { it.isExtendedTier }
-
-        val out = ArrayList<Quality>(4)
-        fun addIfEligible(q: Quality) {
-            if (q !in out && scriptSupports(q)) out.add(q)
-        }
-
-        if (preferred.isExtendedTier) {
-            if (hasLosslessMeta) addIfEligible(preferred)
-        } else if (preferred == Quality.FLAC24) {
-            if (hasLosslessMeta) addIfEligible(Quality.FLAC24)
-        }
-
         val startRank = Quality.rank(preferred)
-        if (startRank <= Quality.rank(Quality.FLAC) && hasLosslessMeta) {
-            addIfEligible(Quality.FLAC)
+        val out = ArrayList<Quality>(Quality.orderedHighToLow.size)
+        for (q in Quality.orderedHighToLow) {
+            if (Quality.rank(q) >= startRank && scriptSupports(q)) {
+                out.add(q)
+            }
         }
-        if (startRank <= Quality.rank(Quality.K320) && (trackQs.isEmpty() || Quality.K320 in trackQs || hasLosslessMeta)) {
-            addIfEligible(Quality.K320)
-        }
-        addIfEligible(Quality.K128)
+        if (Quality.K128 !in out) out.add(Quality.K128)
         return out
     }
 

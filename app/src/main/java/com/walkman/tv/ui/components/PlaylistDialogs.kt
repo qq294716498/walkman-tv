@@ -45,8 +45,6 @@ import com.walkman.tv.ui.appContainer
 import com.walkman.tv.ui.theme.AppColors
 import kotlinx.coroutines.launch
 
-private fun Modifier.focusRequesterIfFirst(fr: FocusRequester): Modifier = this.focusRequester(fr)
-
 /**
  * "Add this track to..." dialog. Shows every playlist (我喜欢的 + user-created) with a check
  * indicator showing whether [track] is in it; tapping toggles the check, and nothing is written
@@ -62,9 +60,12 @@ fun PlaylistPickerDialog(track: Track, onDismiss: () -> Unit, showDownloadButton
     val all = listOf(love) + userLists
     var showCreate by remember { mutableStateOf(false) }
     var showDownload by remember { mutableStateOf(false) }
-    // Pending membership: starts as the lists already holding [track]; rows only toggle this set.
+    // Pending membership: starts with existing lists PLUS 「我喜欢的」 pre-checked so tapping
+    // heart -> OK adds to favorites with zero extra D-pad navigation.
     var selected by remember(track.id) {
-        mutableStateOf(all.filter { pl -> pl.tracks.any { it.id == track.id } }.mapTo(HashSet()) { it.id }.toSet())
+        val existing = all.filter { pl -> pl.tracks.any { it.id == track.id } }.mapTo(HashSet()) { it.id }
+        existing.add(Playlist.LOVE)
+        mutableStateOf(existing.toSet())
     }
     fun commit() {
         val pending = selected
@@ -84,11 +85,13 @@ fun PlaylistPickerDialog(track: Track, onDismiss: () -> Unit, showDownloadButton
         onDismiss()
     }
 
-    // Focus the row most-likely useful first — the first playlist the track is *not* in (so
-    // tapping just adds, no toggle dance), falling back to row 0.
-    val firstRowFocus = remember { FocusRequester() }
-    LaunchedEffect(track.id) {
-        runCatching { firstRowFocus.requestFocus() }
+    // Focus 完成 by default so user only needs one OK press to confirm adding to 我喜欢的;
+    // left/right reaches 取消 / 新建歌单 / 下载, up reaches the playlist list.
+    val doneFocus = remember { FocusRequester() }
+    LaunchedEffect(track.id, showDownload, showCreate) {
+        if (!showDownload && !showCreate) {
+            runCatching { doneFocus.requestFocus() }
+        }
     }
 
     // While a stacked dialog is open (download / new-name), suppress the picker so the two
@@ -125,14 +128,9 @@ fun PlaylistPickerDialog(track: Track, onDismiss: () -> Unit, showDownloadButton
             ) {
                 items(all, key = { it.id }) { pl ->
                     val inList = pl.id in selected
-                    val rowMod = if (pl.id == all.first().id) {
-                        Modifier.fillMaxWidth().focusRequesterIfFirst(firstRowFocus)
-                    } else {
-                        Modifier.fillMaxWidth()
-                    }
                     TvFocusable(
                         onClick = { selected = if (inList) selected - pl.id else selected + pl.id },
-                        modifier = rowMod,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
@@ -200,6 +198,7 @@ fun PlaylistPickerDialog(track: Track, onDismiss: () -> Unit, showDownloadButton
                 TvPill(
                     onClick = { commit() },
                     selected = true,
+                    modifier = Modifier.focusRequester(doneFocus),
                     contentPadding = PaddingValues(horizontal = 22.dp, vertical = 8.dp),
                 ) {
                     Text("完成", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
