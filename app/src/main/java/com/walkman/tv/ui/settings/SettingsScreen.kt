@@ -829,6 +829,23 @@ private fun UpdateSection() {
                     Text(s.release.notes, color = AppColors.TextMuted, fontSize = 12.sp, maxLines = 6, overflow = TextOverflow.Ellipsis)
                 }
             }
+            is UpdateState.Downloading -> {
+                val info = if (s.testingMirrors) {
+                    "正在并发测速优选最快国内镜像节点…"
+                } else {
+                    val speedStr = com.walkman.tv.playback.update.UpdateManager.formatSpeed(s.speedBytesPerSec)
+                    buildString {
+                        if (s.mirrorName.isNotBlank()) append("加速节点：${s.mirrorName}")
+                        if (speedStr.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(speedStr)
+                        }
+                    }
+                }
+                if (info.isNotBlank()) {
+                    Text(info, color = AppColors.TextMuted, fontSize = 12.sp)
+                }
+            }
             is UpdateState.Downloaded -> {
                 Text("下载完成", color = AppColors.AccentGreen, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 if (permHint) {
@@ -838,7 +855,7 @@ private fun UpdateSection() {
                     )
                 }
             }
-            else -> {} // Idle / Downloading — the button label carries the state
+            else -> {}
         }
 
         // ONE stable button: its label + action follow the state, but the composable node never
@@ -849,7 +866,7 @@ private fun UpdateSection() {
             is UpdateState.UpToDate -> "重新检查"
             is UpdateState.Failed -> "重试"
             is UpdateState.Available -> "下载并安装"
-            is UpdateState.Downloading -> "正在下载 ${(s.progress * 100).toInt()}%…"
+            is UpdateState.Downloading -> if (s.testingMirrors) "优选镜像中…" else "正在下载 ${(s.progress * 100).toInt()}%…"
             is UpdateState.Downloaded -> "立即安装"
             is UpdateState.Idle -> "检查更新"
         }

@@ -30,7 +30,11 @@
 ### 1. Folia 沉浸式 GPU 动态歌词舞台（专为电视 GPU 深度调优）
 
 <p align="center">
-  <img src="docs/images/folia-lumiere.png" alt="Folia 绘光 Lumiere 动态歌词舞台 · Master FLAC 24bit/96kHz" width="95%" />
+  <img src="docs/images/folia-lumiere.png" alt="Folia 绘光 Lumiere 动态歌词舞台 · Master FLAC 24bit/96kHz" width="98%" />
+</p>
+<p align="center">
+  <img src="docs/images/folia-raindrop.png" alt="Folia 雨窗水滴玻璃动态歌词舞台" width="49%" />
+  <img src="docs/images/player-vinyl.png" alt="原生动态歌词 · 旋转黑胶与实时声波" width="49%" />
 </p>
 
 - **丰富的歌词风格**：播放器内直接打开「歌词样式工坊」，支持原生「经典」「类苹果（60fps 像素扫光 + 旋转黑胶盘）」与 **18 套 Folia WebGL2 / PixiJS / Three.js 动态舞台模板**、**6 种流动背景**、字体族、字号倍率、律动强度、日间模式与随机切换。
