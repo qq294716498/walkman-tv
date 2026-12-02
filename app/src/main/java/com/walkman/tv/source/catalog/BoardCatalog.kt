@@ -26,16 +26,35 @@ class Boards(private val http: CatalogHttp) {
     fun servicesAll(): List<BoardService> = services
 }
 
-/** Fill per-song covers via Kuwo's artistpicserver (plain-text URL body). */
-internal suspend fun fillKuwoCovers(http: CatalogHttp, tracks: List<Track>): List<Track> = coroutineScope {
-    tracks.map { t ->
-        async {
-            if (t.picURL != null) return@async t
-            val url = "http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${t.songmid}"
-            val pic = runCatching { http.getText(url).trim() }.getOrNull()
-            if (pic != null && pic.startsWith("http")) t.copy(picURL = pic) else t
+/**
+ * Fill per-song covers via Kuwo's artistpicserver (plain-text URL body) within a bounded budget.
+ * Only enriches the first [maxFetch] tracks missing artwork and caps total wait at [budgetMs] so
+ * search/board/songlist screens never stall behind 30–300 per-track cover HTTP calls on slow TVs.
+ */
+internal suspend fun fillKuwoCovers(
+    http: CatalogHttp,
+    tracks: List<Track>,
+    maxFetch: Int = 16,
+    budgetMs: Long = 2_500L,
+): List<Track> {
+    val candidates = tracks.filter { it.picURL == null }.take(maxFetch)
+    if (candidates.isEmpty()) return tracks
+    val covers = java.util.concurrent.ConcurrentHashMap<String, String>()
+    kotlinx.coroutines.withTimeoutOrNull(budgetMs) {
+        coroutineScope {
+            candidates.map { t ->
+                async {
+                    val url = "http://artistpicserver.kuwo.cn/pic.web?corp=kuwo&type=rid_pic&pictype=500&size=500&rid=${t.songmid}"
+                    val pic = runCatching { http.getText(url).trim() }.getOrNull()
+                    if (pic != null && pic.startsWith("http")) covers[t.songmid] = pic
+                }
+            }.awaitAll()
         }
-    }.awaitAll()
+    }
+    if (covers.isEmpty()) return tracks
+    return tracks.map { t ->
+        if (t.picURL != null) t else covers[t.songmid]?.let { t.copy(picURL = it) } ?: t
+    }
 }
 
 // MARK: - Kuwo

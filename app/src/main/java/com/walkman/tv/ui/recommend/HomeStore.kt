@@ -28,6 +28,7 @@ data class HomeState(
     val recommendations: List<SonglistInfo> = emptyList(),
     val boards: List<BoardInfo> = emptyList(),
     val sources: List<SourceID> = emptyList(),
+    val error: String? = null,
 )
 
 /**
@@ -35,11 +36,11 @@ data class HomeState(
  * docs/discover-page-spec-android-tv.md §3:
  *   1. Parallel fetch each enabled source's top recommended songlists (1st order, ALL tag, page 1).
  *   2. Hero pool = first songlist of each source.
- *   3. Recommendations row = drop-first interleave across sources, take 12.
+ *   3. Recommendations row = drop-first interleave across sources, take 15.
  *   4. Boards row = quota-balanced across sources, target total 12.
  *
- * Re-runs only when the set of enabled sources actually changed (sorted-joined keys), so flipping
- * an unrelated setting doesn't refetch.
+ * Streams results incrementally as each platform responds (bounded by a per-source timeout) so
+ * one slow or unreachable platform never blocks the whole home screen.
  */
 class HomeStore(
     private val songlists: Songlists,
@@ -51,15 +52,23 @@ class HomeStore(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var loadJob: Job? = null
 
-    /** Identity of the last load — sorted joined source keys. Re-loading the same set is a no-op. */
+    /** Identity of the last load — sorted joined source keys. */
     private var lastSourcesKey: String = ""
+    private var lastSources: List<SourceID> = emptyList()
 
     fun loadIfNeeded(homeSources: Set<SourceID>, force: Boolean = false) {
         val srcs = SourceID.homePageOrder.filter { it in homeSources }
         val key = srcs.joinToString(",") { it.key }
-        if (!force && key == lastSourcesKey && !_state.value.isLoading) return
+        val cur = _state.value
+        val hasContent = cur.heroes.isNotEmpty() || cur.recommendations.isNotEmpty()
+        if (!force && key == lastSourcesKey && (cur.isLoading || hasContent)) return
         lastSourcesKey = key
+        lastSources = srcs
         load(srcs)
+    }
+
+    fun reload() {
+        if (lastSources.isNotEmpty()) load(lastSources)
     }
 
     private fun load(srcs: List<SourceID>) {
@@ -68,61 +77,95 @@ class HomeStore(
             _state.update {
                 it.copy(
                     isLoading = false, heroes = emptyList(), recommendations = emptyList(),
-                    boards = emptyList(), sources = emptyList(),
+                    boards = emptyList(), sources = emptyList(), error = null,
                 )
             }
             return
         }
         loadJob = scope.launch {
-            _state.update { it.copy(isLoading = true, sources = srcs) }
+            _state.update { it.copy(isLoading = true, sources = srcs, error = null) }
 
-            // Section 3 step 1: parallel songlist fetch per source.
-            val groups: Map<SourceID, List<SonglistInfo>> = coroutineScope {
-                srcs.map { s ->
-                    async {
-                        val svc = songlists.serviceFor(s)
-                        if (svc == null) return@async s to emptyList()
-                        val order = svc.orders.firstOrNull() ?: return@async s to emptyList()
-                        val list = runCatching { svc.fetchRecommended(order, SonglistTag.ALL, 1) }
-                            .getOrDefault(emptyList())
-                        s to list
+            val groups = java.util.concurrent.ConcurrentHashMap<SourceID, List<SonglistInfo>>()
+            val boardsBySource = java.util.concurrent.ConcurrentHashMap<SourceID, List<BoardInfo>>()
+            val errors = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+            fun publish(stillLoading: Boolean) {
+                val heroes = srcs.mapNotNull { s -> groups[s]?.firstOrNull()?.let { HeroItem(it, s) } }
+                val tails = srcs.associateWith { groups[it].orEmpty().drop(1).take(8) }
+                val recs = mutableListOf<SonglistInfo>()
+                val maxSize = tails.values.maxOfOrNull { it.size } ?: 0
+                for (i in 0 until maxSize) {
+                    for (s in srcs) tails[s]?.getOrNull(i)?.let { recs += it }
+                }
+                val recommendations = recs.take(15)
+                val boardList = balanceBoards(srcs, boardsBySource, totalTarget = 12)
+                val finalError = if (!stillLoading && heroes.isEmpty() && recommendations.isEmpty()) {
+                    errors.firstOrNull() ?: "未能获取到推荐内容，请检查电视网络连接后重试"
+                } else {
+                    null
+                }
+                _state.update {
+                    it.copy(
+                        isLoading = stillLoading,
+                        heroes = heroes,
+                        recommendations = recommendations,
+                        boards = boardList,
+                        sources = srcs,
+                        error = finalError,
+                    )
+                }
+            }
+
+            // Launch songlist & board fetches concurrently per platform; publish incrementally as
+            // each platform responds so fast platforms appear immediately.
+            coroutineScope {
+                val songlistJobs = srcs.mapNotNull { s ->
+                    val svc = songlists.serviceFor(s) ?: return@mapNotNull null
+                    val order = svc.orders.firstOrNull() ?: return@mapNotNull null
+                    launch {
+                        try {
+                            val list = kotlinx.coroutines.withTimeout(PER_SOURCE_TIMEOUT_MS) {
+                                svc.fetchRecommended(order, SonglistTag.ALL, 1)
+                            }
+                            if (list.isNotEmpty()) {
+                                groups[s] = list
+                                publish(stillLoading = true)
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                                errors += "${s.displayName}请求超时"
+                            } else {
+                                throw e
+                            }
+                        } catch (e: Throwable) {
+                            errors += "${s.displayName}：${describeNetworkError(e)}"
+                        }
                     }
-                }.awaitAll().toMap()
-            }
+                }
 
-            // Step 2: hero pool — 1 per enabled source (the first of its recommendations).
-            val heroes = srcs.mapNotNull { s -> groups[s]?.firstOrNull()?.let { HeroItem(it, s) } }
-
-            // Step 3: recommendation tail interleave — never two in a row from the same source.
-            val tails = srcs.associateWith { groups[it].orEmpty().drop(1).take(8) }
-            val recs = mutableListOf<SonglistInfo>()
-            val maxSize = tails.values.maxOfOrNull { it.size } ?: 0
-            for (i in 0 until maxSize) {
-                for (s in srcs) tails[s]?.getOrNull(i)?.let { recs += it }
-            }
-            val recommendations = recs.take(15)
-
-            // Step 4: boards — parallel fetch, then quota-balance across enabled sources.
-            val boardsBySource: Map<SourceID, List<BoardInfo>> = coroutineScope {
-                srcs.map { s ->
-                    async {
-                        val svc = boards.serviceFor(s)
-                        if (svc == null) return@async s to emptyList()
-                        s to runCatching { svc.fetchBoards() }.getOrDefault(emptyList())
+                val boardJobs = srcs.mapNotNull { s ->
+                    val svc = boards.serviceFor(s) ?: return@mapNotNull null
+                    launch {
+                        try {
+                            val list = kotlinx.coroutines.withTimeout(PER_SOURCE_TIMEOUT_MS) {
+                                svc.fetchBoards()
+                            }
+                            if (list.isNotEmpty()) {
+                                boardsBySource[s] = list
+                                publish(stillLoading = true)
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            if (e !is kotlinx.coroutines.TimeoutCancellationException) throw e
+                        } catch (_: Throwable) {
+                            // Boards are secondary; songlist errors already surface if everything failed.
+                        }
                     }
-                }.awaitAll().toMap()
-            }
-            val boardList = balanceBoards(srcs, boardsBySource, totalTarget = 12)
+                }
 
-            _state.update {
-                it.copy(
-                    isLoading = false,
-                    heroes = heroes,
-                    recommendations = recommendations,
-                    boards = boardList,
-                    sources = srcs,
-                )
+                (songlistJobs + boardJobs).forEach { it.join() }
             }
+
+            publish(stillLoading = false)
         }
     }
 
@@ -156,5 +199,18 @@ class HomeStore(
         }
         // Stable per-source order then flatten.
         return srcs.flatMap { picked[it].orEmpty() }
+    }
+
+    companion object {
+        private const val PER_SOURCE_TIMEOUT_MS = 10_000L
+
+        internal fun describeNetworkError(t: Throwable): String = when (t) {
+            is kotlinx.coroutines.TimeoutCancellationException,
+            is java.net.SocketTimeoutException -> "连接超时"
+            is java.net.UnknownHostException -> "DNS 解析失败"
+            is javax.net.ssl.SSLException -> "HTTPS 握手失败（请检查电视系统时间）"
+            is java.net.ConnectException -> "无法连接服务器"
+            else -> t.message?.take(40) ?: t.javaClass.simpleName
+        }
     }
 }

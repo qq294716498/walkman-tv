@@ -44,10 +44,55 @@ class Catalogs(
     suspend fun searchAll(keyword: String, page: Int = 1): List<Track> {
         val groups: Map<SourceID, List<Track>> = coroutineScope {
             services.values.map { svc ->
-                async { svc.source to runCatching { svc.search(keyword, page) }.getOrDefault(emptyList()) }
+                async {
+                    val list = runCatching {
+                        kotlinx.coroutines.withTimeout(PER_SOURCE_SEARCH_TIMEOUT_MS) {
+                            svc.search(keyword, page)
+                        }
+                    }.getOrDefault(emptyList())
+                    svc.source to list
+                }
             }.awaitAll().toMap()
         }
         return interleave(groups)
+    }
+
+    /**
+     * Stream multi-platform search results incrementally as each platform finishes, bounded by a
+     * per-source timeout so one slow platform never blocks the search screen.
+     * Returns the first network error encountered (if any) for empty-state diagnostics.
+     */
+    suspend fun searchAllIncremental(
+        keyword: String,
+        page: Int = 1,
+        onUpdate: (List<Track>) -> Unit,
+    ): String? {
+        val groups = java.util.concurrent.ConcurrentHashMap<SourceID, List<Track>>()
+        val errors = java.util.concurrent.CopyOnWriteArrayList<String>()
+        coroutineScope {
+            services.values.map { svc ->
+                async {
+                    try {
+                        val list = kotlinx.coroutines.withTimeout(PER_SOURCE_SEARCH_TIMEOUT_MS) {
+                            svc.search(keyword, page)
+                        }
+                        if (list.isNotEmpty()) {
+                            groups[svc.source] = list
+                            onUpdate(interleave(groups))
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                            errors += "${svc.source.displayName}搜索超时"
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Throwable) {
+                        errors += "${svc.source.displayName}：${com.walkman.tv.ui.recommend.HomeStore.describeNetworkError(e)}"
+                    }
+                }
+            }.awaitAll()
+        }
+        return errors.firstOrNull()
     }
 
     private fun interleave(groups: Map<SourceID, List<Track>>): List<Track> {
@@ -63,6 +108,10 @@ class Catalogs(
             }
         }
         return out
+    }
+
+    companion object {
+        private const val PER_SOURCE_SEARCH_TIMEOUT_MS = 10_000L
     }
 }
 

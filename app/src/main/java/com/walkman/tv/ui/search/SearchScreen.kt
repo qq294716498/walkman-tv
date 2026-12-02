@@ -63,6 +63,8 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
     var songlists by remember { mutableStateOf<List<SonglistInfo>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var searched by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var retryNonce by remember { mutableStateOf(0) }
     var showQr by remember { mutableStateOf(false) }
     var hotColumns by remember { mutableStateOf<List<com.walkman.tv.source.catalog.HotSearchColumn>>(emptyList()) }
 
@@ -73,35 +75,62 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
 
     // Auto-search reactively whenever the query string or platform filter changes.
     // Cancels any in-flight search automatically if the user keeps typing.
-    LaunchedEffect(query, filter) {
+    LaunchedEffect(query, filter, retryNonce) {
         val q = query.trim()
         if (q.isEmpty()) {
             tracks = emptyList()
             songlists = emptyList()
             loading = false
             searched = false
+            searchError = null
             return@LaunchedEffect
         }
         loading = true
         searched = true
+        searchError = null
+        tracks = emptyList()
+        songlists = emptyList()
         kotlinx.coroutines.delay(250)
         val f = filter
-        val pair = runCatching {
-            coroutineScope {
-                val tracksJob = async {
-                    if (f == null) appContainer.catalogs.searchAll(q)
-                    else appContainer.catalogs.search(f, q)
+        var firstError: String? = null
+        coroutineScope {
+            val tracksJob = launch {
+                if (f == null) {
+                    firstError = appContainer.catalogs.searchAllIncremental(q) { partial ->
+                        tracks = partial
+                    }
+                } else {
+                    try {
+                        tracks = kotlinx.coroutines.withTimeout(10_000L) {
+                            appContainer.catalogs.serviceFor(f)?.search(q, 1) ?: emptyList()
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        if (e is kotlinx.coroutines.TimeoutCancellationException) {
+                            firstError = "${f.displayName}搜索超时"
+                        } else {
+                            throw e
+                        }
+                    } catch (e: Throwable) {
+                        firstError = "${f.displayName}：${com.walkman.tv.ui.recommend.HomeStore.describeNetworkError(e)}"
+                    }
                 }
-                val songlistsJob = async {
-                    if (f == null) appContainer.songlists.searchAll(q)
-                    else appContainer.songlists.serviceFor(f)?.search(q, 1) ?: emptyList()
-                }
-                tracksJob.await() to songlistsJob.await()
             }
-        }.getOrDefault(emptyList<Track>() to emptyList<SonglistInfo>())
-        tracks = pair.first
-        songlists = pair.second
+            val songlistsJob = launch {
+                val sl = runCatching {
+                    kotlinx.coroutines.withTimeout(10_000L) {
+                        if (f == null) appContainer.songlists.searchAll(q)
+                        else appContainer.songlists.serviceFor(f)?.search(q, 1) ?: emptyList()
+                    }
+                }.getOrDefault(emptyList())
+                songlists = sl
+            }
+            tracksJob.join()
+            songlistsJob.join()
+        }
         loading = false
+        if (tracks.isEmpty() && songlists.isEmpty()) {
+            searchError = firstError
+        }
         // Record settled queries into search history without polluting it with every single-letter prefix.
         kotlinx.coroutines.delay(1_200)
         appContainer.searchHistoryStore.record(q)
@@ -150,10 +179,12 @@ fun SearchScreen(onOpenPlayer: () -> Unit, modifier: Modifier = Modifier) {
             ResultsPane(
                 loading = loading,
                 searched = searched,
+                error = searchError,
                 songlists = songlists,
                 tracks = tracks,
                 hotColumns = hotColumns,
                 onOpenPlayer = onOpenPlayer,
+                onRetry = { retryNonce++ },
                 onPickHistory = { kw -> query = kw },
                 onPickHot = { kw -> query = kw },
                 onPickSonglist = { info ->
@@ -257,17 +288,19 @@ private fun PlatformChipRow(filter: SourceID?, onSelect: (SourceID?) -> Unit) {
 private fun ResultsPane(
     loading: Boolean,
     searched: Boolean,
+    error: String?,
     songlists: List<SonglistInfo>,
     tracks: List<Track>,
     hotColumns: List<com.walkman.tv.source.catalog.HotSearchColumn>,
     onOpenPlayer: () -> Unit,
+    onRetry: () -> Unit,
     onPickSonglist: (SonglistInfo) -> Unit,
     onPickHistory: (String) -> Unit = {},
     onPickHot: (String) -> Unit = {},
 ) {
     val history by appContainer.searchHistoryStore.items.collectAsState()
     when {
-        loading -> LoadingState(Modifier.fillMaxSize())
+        loading && songlists.isEmpty() && tracks.isEmpty() -> LoadingState(Modifier.fillMaxSize())
         !searched -> {
             // Before searching: recent-search chips (if any) on top, then the 4-column hot lists.
             Column(modifier = Modifier.fillMaxSize().padding(top = 4.dp)) {
@@ -282,8 +315,24 @@ private fun ResultsPane(
                 }
             }
         }
-        songlists.isEmpty() && tracks.isEmpty() ->
-            EmptyHint("没有找到结果", Modifier.fillMaxSize())
+        songlists.isEmpty() && tracks.isEmpty() -> {
+            if (!error.isNullOrBlank()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text("搜索失败", color = AppColors.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                        Text(error, color = AppColors.TextSecondary, fontSize = 13.sp)
+                        TvPill(onClick = onRetry, selected = true) {
+                            Text("重试", fontSize = 13.sp)
+                        }
+                    }
+                }
+            } else {
+                EmptyHint("没有找到结果", Modifier.fillMaxSize())
+            }
+        }
         else -> Column(modifier = Modifier.fillMaxSize()) {
             if (songlists.isNotEmpty()) {
                 SectionHeader("歌单 (${songlists.size})")

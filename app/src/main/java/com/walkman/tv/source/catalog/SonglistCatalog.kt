@@ -91,11 +91,13 @@ private class QishuiSonglist(
         } else {
             listOf("热门歌单", "汽水推荐")
         }
-        val combined = mutableListOf<SonglistInfo>()
-        for (q in queries) {
-            val batch = runCatching { qishui.searchPlaylists(q, limit = 16, offset = offset) }
-                .getOrDefault(emptyList())
-            combined += batch
+        val combined = coroutineScope {
+            queries.map { q ->
+                async {
+                    runCatching { qishui.searchPlaylists(q, limit = 16, offset = offset) }
+                        .getOrDefault(emptyList())
+                }
+            }.awaitAll().flatten()
         }
         return combined
             .distinctBy { it.id }

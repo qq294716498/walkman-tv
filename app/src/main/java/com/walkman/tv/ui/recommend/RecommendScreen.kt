@@ -448,8 +448,17 @@ private fun RecommendGrid(
         }
         when {
           settings.homeSources.isEmpty() -> item { NoSourcesHint(onNavigate) }
-          home.isLoading && home.heroes.isEmpty() -> item { LoadingPlaceholder() }
+          home.isLoading && home.heroes.isEmpty() && home.recommendations.isEmpty() && home.boards.isEmpty() ->
+            item { LoadingPlaceholder() }
           else -> {
+            if (!home.isLoading && home.heroes.isEmpty() && home.recommendations.isEmpty()) {
+              item {
+                HomeErrorCard(
+                  message = home.error ?: "暂时未能获取到推荐内容，请检查电视网络后重试",
+                  onRetry = { appContainer.homeStore.reload() },
+                )
+              }
+            }
             if (home.heroes.isNotEmpty()) item {
               HeroCarousel(home.heroes) { hero -> openSonglist(hero.songlist) }
             }
@@ -869,6 +878,26 @@ private fun LoadingPlaceholder() {
           )
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun HomeErrorCard(message: String, onRetry: () -> Unit) {
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(16.dp))
+      .background(AppColors.BgPanel)
+      .padding(horizontal = 24.dp, vertical = 22.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    Text("推荐内容加载失败", color = AppColors.TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+    Text(message, color = AppColors.TextSecondary, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Spacer(Modifier.height(2.dp))
+    TvPill(onClick = onRetry, selected = true) {
+      Text("重新加载", fontSize = 13.sp)
     }
   }
 }

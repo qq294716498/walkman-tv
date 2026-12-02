@@ -44,10 +44,16 @@ class AppContainer(val appContext: Context) {
         private set
 
     val httpClient: OkHttpClient by lazy {
+        val dispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        }
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
-            .callTimeout(25, TimeUnit.SECONDS)
+            .dispatcher(dispatcher)
+            .dns(Ipv4FirstDns)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(18, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -320,5 +326,21 @@ class AppContainer(val appContext: Context) {
         if (::playbackController.isInitialized) {
             runCatching { playbackSnapshotStore.saveBlocking(playbackController.snapshot()) }
         }
+    }
+}
+
+/**
+ * Prefer IPv4 addresses ahead of IPv6 on dual-stack networks. Many Android TV ROMs / home routers
+ * advertise IPv6 addresses whose external route drops packets, causing OkHttp to stall on IPv6
+ * until connectTimeout before ever trying IPv4. Pure-IPv6 networks still work via the fallback.
+ */
+private object Ipv4FirstDns : okhttp3.Dns {
+    override fun lookup(hostname: String): List<java.net.InetAddress> {
+        val all = okhttp3.Dns.SYSTEM.lookup(hostname)
+        if (all.size <= 1) return all
+        val v4 = all.filterIsInstance<java.net.Inet4Address>()
+        if (v4.isEmpty() || v4.size == all.size) return all
+        val others = all.filter { it !is java.net.Inet4Address }
+        return v4 + others
     }
 }

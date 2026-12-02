@@ -22,6 +22,7 @@ class App : Application(), ImageLoaderFactory {
     }
 
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
+        .okHttpClient { container.httpClient }
         .memoryCache {
             MemoryCache.Builder(this)
                 // Keep memory cache modest for 1-2GB RAM Android TV boxes to avoid GC jank.
