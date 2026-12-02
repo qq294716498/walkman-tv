@@ -18,7 +18,11 @@ class BuiltInResolver(
     private val qishui: com.walkman.tv.cloud.QishuiAccount? = null,
 ) {
 
-    data class ResolvedURL(val url: String, val warning: String? = null)
+    data class ResolvedURL(
+        val url: String,
+        val warning: String? = null,
+        val quality: Quality? = null,
+    )
     class ResolveException(message: String) : Exception(message)
 
     private val client = client.newBuilder()
@@ -29,12 +33,13 @@ class BuiltInResolver(
     suspend fun resolve(track: Track, quality: Quality): ResolvedURL = withContext(Dispatchers.IO) {
         when (track.source) {
             SourceID.QS -> {
-                val u = qishui?.resolvePlaintextAudio(track.songmid, quality)
+                val audio = qishui?.resolvePlaintextAudioWithQuality(track.songmid, quality)
                     ?: throw ResolveException("该汽水曲目需要 LX 音源脚本或换源播放")
-                ResolvedURL(u)
+                val warn = if (audio.isPreview) "当前为汽水试听片段，后台查找完整高音质…" else null
+                ResolvedURL(audio.url, warning = warn, quality = audio.quality)
             }
             SourceID.KW -> resolveKuwo(track.songmid, quality)
-            SourceID.WY -> ResolvedURL(resolveNetEase(track.songmid))
+            SourceID.WY -> ResolvedURL(resolveNetEase(track.songmid), quality = Quality.K128)
             else -> throw ResolveException("内置直连暂不支持 ${track.source.displayName}")
         }
     }
@@ -51,19 +56,26 @@ class BuiltInResolver(
         Quality.FLAC24, Quality.HIRES, Quality.ATMOS, Quality.ATMOS_PLUS, Quality.MASTER -> "4000khires"
     }
 
+    private fun qualityFromKuwoBR(br: String): Quality = when (br) {
+        "4000khires" -> Quality.FLAC24
+        "2000kflac" -> Quality.FLAC
+        "320kmp3" -> Quality.K320
+        else -> Quality.K128
+    }
+
     private fun resolveKuwo(songmid: String, quality: Quality): ResolvedURL {
         val preferred = kuwoBR(quality)
         var lastDRM: String? = null
         for (br in orderedKuwoBRs(preferred)) {
             runCatching { kuwoConvertURL3(songmid, br) }.getOrNull()?.let { u ->
-                if (isKuwoDRMPlaceholder(u)) lastDRM = u else return ResolvedURL(u)
+                if (isKuwoDRMPlaceholder(u)) lastDRM = u else return ResolvedURL(u, quality = qualityFromKuwoBR(br))
             }
         }
         runCatching { kuwoConvertURLLegacy(songmid, preferred) }.getOrNull()?.let { u ->
-            if (isKuwoDRMPlaceholder(u)) lastDRM = u else return ResolvedURL(u)
+            if (isKuwoDRMPlaceholder(u)) lastDRM = u else return ResolvedURL(u, quality = qualityFromKuwoBR(preferred))
         }
         lastDRM?.let {
-            return ResolvedURL(it, "酷我对未授权请求只返回 DRM 占位音频。需要能解析真实 URL 的 v4 脚本才能听到原曲。")
+            return ResolvedURL(it, "酷我对未授权请求只返回 DRM 占位音频。需要能解析真实 URL 的 v4 脚本才能听到原曲。", Quality.K128)
         }
         throw ResolveException("该曲目可能是 VIP 或受限歌曲")
     }

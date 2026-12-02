@@ -88,6 +88,7 @@ class AudioSpecProbe(private val http: OkHttpClient) {
         }
         val partFile = File(destFile.parentFile, "${destFile.name}.part")
         var call: okhttp3.Call? = null
+        var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
         try {
             destFile.parentFile?.mkdirs()
             if (partFile.exists()) partFile.delete()
@@ -98,8 +99,14 @@ class AudioSpecProbe(private val http: OkHttpClient) {
             val client = http.newBuilder()
                 .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
                 .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                // Don't inherit the short API callTimeout — a 50MB Hi-Res FLAC preload can legitimately
+                // take longer than 18s while still making steady progress.
+                .callTimeout(0, java.util.concurrent.TimeUnit.MILLISECONDS)
                 .build()
             call = client.newCall(req)
+            // Immediately abort the underlying socket when the track changes and the job is cancelled.
+            cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                ?.invokeOnCompletion { cause -> if (cause != null) call.cancel() }
             call.execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext VerifyResult(false, null)
                 val ct = resp.header("Content-Type").orEmpty().lowercase()
@@ -115,7 +122,8 @@ class AudioSpecProbe(private val http: OkHttpClient) {
                 val buf = ByteArray(32_768)
                 partFile.outputStream().use { out ->
                     while (true) {
-                        if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive!!) {
+                        val active = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.isActive ?: true
+                        if (!active) {
                             call.cancel()
                             return@withContext VerifyResult(false, null)
                         }
@@ -148,6 +156,9 @@ class AudioSpecProbe(private val http: OkHttpClient) {
             runCatching { partFile.delete() }
             runCatching { destFile.delete() }
             VerifyResult(false, null)
+        } finally {
+            cancelHandle?.dispose()
+            if (partFile.exists()) runCatching { partFile.delete() }
         }
     }
 

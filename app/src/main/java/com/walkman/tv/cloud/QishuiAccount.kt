@@ -577,90 +577,113 @@ class QishuiAccount(
         LyricParser.parse(mainLrc, transLrc).ifEmpty { null }
     }
 
+    data class PlaintextAudio(
+        val url: String,
+        val quality: Quality,
+        val isPreview: Boolean = false,
+    )
+
     /**
      * Plaintext audio URL resolver via Qishui car `/media/mget/`.
      * Handles both JSONArray and JSONObject `video_list` formats plus base64-encoded ByteDance URLs.
      */
-    suspend fun resolvePlaintextAudio(trackId: String, preferred: Quality): String? = withContext(Dispatchers.IO) {
-        val entity = fetchTrackEntity(trackId) ?: return@withContext null
-        val player = entity.optJSONObject("player_info") ?: return@withContext null
-        val requestedRank = when (preferred) {
-            Quality.K128 -> 0
-            Quality.K320 -> 1
-            Quality.FLAC -> 2
-            Quality.FLAC24, Quality.HIRES, Quality.ATMOS, Quality.ATMOS_PLUS, Quality.MASTER -> 3
-        }
-        data class Candidate(val url: String, val rank: Int, val bitrate: Long)
-        for (variant in listOf("full", "preview")) {
-            val vmInfo = player.optJSONObject(variant)?.optJSONObject("video_model_info") ?: continue
-            val candidates = mutableListOf<Candidate>()
-            val rawVm = vmInfo.opt("video_model")
-            val vmObj = when (rawVm) {
-                is JSONObject -> rawVm
-                is String -> runCatching { JSONObject(rawVm) }.getOrNull()
-                else -> null
+    suspend fun resolvePlaintextAudio(trackId: String, preferred: Quality): String? =
+        resolvePlaintextAudioWithQuality(trackId, preferred)?.url
+
+    suspend fun resolvePlaintextAudioWithQuality(trackId: String, preferred: Quality): PlaintextAudio? =
+        withContext(Dispatchers.IO) {
+            val entity = fetchTrackEntity(trackId) ?: return@withContext null
+            val player = entity.optJSONObject("player_info") ?: return@withContext null
+            val requestedRank = when (preferred) {
+                Quality.K128 -> 0
+                Quality.K320 -> 1
+                Quality.FLAC -> 2
+                Quality.FLAC24, Quality.HIRES, Quality.ATMOS, Quality.ATMOS_PLUS, Quality.MASTER -> 3
             }
-            val videoItems = mutableListOf<JSONObject>()
-            when (val rawList = vmObj?.opt("video_list")) {
-                is JSONArray -> {
-                    for (i in 0 until rawList.length()) {
-                        rawList.optJSONObject(i)?.let(videoItems::add)
-                    }
+            data class Candidate(val url: String, val rank: Int, val bitrate: Long)
+            for (variant in listOf("full", "preview")) {
+                val vmInfo = player.optJSONObject(variant)?.optJSONObject("video_model_info") ?: continue
+                val candidates = mutableListOf<Candidate>()
+                val rawVm = vmInfo.opt("video_model")
+                val vmObj = when (rawVm) {
+                    is JSONObject -> rawVm
+                    is String -> runCatching { JSONObject(rawVm) }.getOrNull()
+                    else -> null
                 }
-                is JSONObject -> {
-                    val keys = rawList.keys()
-                    while (keys.hasNext()) {
-                        rawList.optJSONObject(keys.next())?.let(videoItems::add)
+                val videoItems = mutableListOf<JSONObject>()
+                when (val rawList = vmObj?.opt("video_list")) {
+                    is JSONArray -> {
+                        for (i in 0 until rawList.length()) {
+                            rawList.optJSONObject(i)?.let(videoItems::add)
+                        }
                     }
-                }
-            }
-            for (item in videoItems) {
-                if (isEncryptedAudio(item)) continue
-                val u = QishuiProtocol.decodeMediaUrl(
-                    item.optString("main_url"),
-                    item.optString("backup_url_1"),
-                    item.optString("url"),
-                ) ?: continue
-                val meta = item.optJSONObject("video_meta")
-                val qRank = qishuiQualityRank(meta?.optString("quality") ?: item.optString("definition"))
-                val br = meta?.optLong("bitrate", 0L) ?: item.optLong("bitrate", 0L)
-                candidates += Candidate(u, qRank, br)
-            }
-            if (candidates.isEmpty()) {
-                val playInfoUrl = vmInfo.optString("url_player_info").trim()
-                if (playInfoUrl.startsWith("https://") || playInfoUrl.startsWith("http://")) {
-                    val infoJson = runCatching {
-                        executeJson(Request.Builder().url(playInfoUrl).header("User-Agent", QishuiProtocol.UA).build())
-                    }.getOrNull()
-                    val piList = infoJson?.optJSONObject("Result")?.optJSONObject("Data")?.optJSONArray("PlayInfoList")
-                        ?: infoJson?.optJSONObject("data")?.optJSONArray("PlayInfoList")
-                        ?: infoJson?.optJSONArray("PlayInfoList")
-                    if (piList != null) {
-                        for (i in 0 until piList.length()) {
-                            val item = piList.optJSONObject(i) ?: continue
-                            if (isEncryptedAudio(item)) continue
-                            val u = QishuiProtocol.decodeMediaUrl(
-                                item.optString("MainPlayUrl"),
-                                item.optString("BackupPlayUrl"),
-                            ) ?: continue
-                            candidates += Candidate(
-                                url = u,
-                                rank = qishuiQualityRank(item.optString("Quality")),
-                                bitrate = item.optLong("Bitrate", 0L),
-                            )
+                    is JSONObject -> {
+                        val keys = rawList.keys()
+                        while (keys.hasNext()) {
+                            rawList.optJSONObject(keys.next())?.let(videoItems::add)
                         }
                     }
                 }
+                for (item in videoItems) {
+                    if (isEncryptedAudio(item)) continue
+                    val u = QishuiProtocol.decodeMediaUrl(
+                        item.optString("main_url"),
+                        item.optString("backup_url_1"),
+                        item.optString("url"),
+                    ) ?: continue
+                    val meta = item.optJSONObject("video_meta")
+                    val qRank = qishuiQualityRank(meta?.optString("quality") ?: item.optString("definition"))
+                    val br = meta?.optLong("bitrate", 0L) ?: item.optLong("bitrate", 0L)
+                    candidates += Candidate(u, qRank, br)
+                }
+                if (candidates.isEmpty()) {
+                    val playInfoUrl = vmInfo.optString("url_player_info").trim()
+                    if (playInfoUrl.startsWith("https://") || playInfoUrl.startsWith("http://")) {
+                        val infoJson = runCatching {
+                            executeJson(Request.Builder().url(playInfoUrl).header("User-Agent", QishuiProtocol.UA).build())
+                        }.getOrNull()
+                        val piList = infoJson?.optJSONObject("Result")?.optJSONObject("Data")?.optJSONArray("PlayInfoList")
+                            ?: infoJson?.optJSONObject("data")?.optJSONArray("PlayInfoList")
+                            ?: infoJson?.optJSONArray("PlayInfoList")
+                        if (piList != null) {
+                            for (i in 0 until piList.length()) {
+                                val item = piList.optJSONObject(i) ?: continue
+                                if (isEncryptedAudio(item)) continue
+                                val u = QishuiProtocol.decodeMediaUrl(
+                                    item.optString("MainPlayUrl"),
+                                    item.optString("BackupPlayUrl"),
+                                ) ?: continue
+                                candidates += Candidate(
+                                    url = u,
+                                    rank = qishuiQualityRank(item.optString("Quality")),
+                                    bitrate = item.optLong("Bitrate", 0L),
+                                )
+                            }
+                        }
+                    }
+                }
+                if (candidates.isNotEmpty()) {
+                    val allowed = candidates.filter { it.rank <= requestedRank }
+                    val pool = allowed.ifEmpty { candidates }
+                    val best = pool.maxWithOrNull(compareBy<Candidate> { it.rank }.thenBy { it.bitrate })
+                    if (best != null) {
+                        val isPreview = variant == "preview"
+                        val actualQuality = if (isPreview) {
+                            Quality.K128
+                        } else {
+                            when (best.rank) {
+                                0 -> Quality.K128
+                                1 -> Quality.K320
+                                2 -> Quality.FLAC
+                                else -> Quality.FLAC24
+                            }
+                        }
+                        return@withContext PlaintextAudio(best.url, actualQuality, isPreview)
+                    }
+                }
             }
-            if (candidates.isNotEmpty()) {
-                val allowed = candidates.filter { it.rank <= requestedRank }
-                val pool = allowed.ifEmpty { candidates }
-                val best = pool.maxWithOrNull(compareBy<Candidate> { it.rank }.thenBy { it.bitrate })
-                if (best != null) return@withContext best.url
-            }
+            null
         }
-        null
-    }
 
     private suspend fun fetchTrackEntity(trackId: String): JSONObject? {
         if (!trackId.matches(Regex("^\\d{1,30}$"))) return null
