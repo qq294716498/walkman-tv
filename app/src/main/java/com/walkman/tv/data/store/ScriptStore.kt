@@ -3,7 +3,11 @@ package com.walkman.tv.data.store
 import android.content.Context
 import com.walkman.tv.data.model.UserScript
 import com.walkman.tv.source.SourceManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,6 +16,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import java.io.File
+import java.util.Collections
 
 /** Stores imported custom-source scripts and (re)loads enabled ones into [SourceManager]. */
 class ScriptStore(private val context: Context, private val sourceManager: SourceManager) {
@@ -24,16 +29,21 @@ class ScriptStore(private val context: Context, private val sourceManager: Sourc
     private val _scripts = MutableStateFlow<List<UserScript>>(emptyList())
     val scripts: StateFlow<List<UserScript>> = _scripts.asStateFlow()
     private val mutex = Mutex()
-    private val updating = mutableSetOf<String>()
+    private val updating: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val _updateStatus = MutableStateFlow<String?>(null)
     val updateStatus: StateFlow<String?> = _updateStatus.asStateFlow()
 
-    /** Load persisted scripts and start the enabled ones. First-run users start with no
-     *  custom source — they configure their own via Settings (URL / paste / file / QR upload). */
+    /** Load persisted scripts and start the enabled ones concurrently, preserving priority order.
+     *  First-run users start with no custom source — they configure their own via Settings. */
     suspend fun loadAll() = mutex.withLock {
         val list = withContext(Dispatchers.IO) { store.load() }
         _scripts.value = list
-        list.filter { it.enabled }.forEach { sourceManager.load(it) }
+        coroutineScope {
+            list.filter { it.enabled }.map { script ->
+                async { sourceManager.load(script) }
+            }.awaitAll()
+        }
+        sourceManager.reorder(list.map { it.id })
     }
 
     /** Result of [import]: [replaced] is the older copy of the same script (same name + author)
@@ -51,18 +61,22 @@ class ScriptStore(private val context: Context, private val sourceManager: Sourc
      * stayed loaded in [SourceManager] invisibly — and same-named scripts by different authors
      * are kept side by side instead of silently overwriting each other.
      */
-    suspend fun import(raw: String): Result<Imported> = mutex.withLock {
+    suspend fun import(raw: String, sourceUrl: String = ""): Result<Imported> = mutex.withLock {
         val meta = parseHeader(raw)
+        val parsedName = meta["name"] ?: "未命名脚本"
+        val parsedAuthor = meta["author"] ?: ""
+        val old = _scripts.value.firstOrNull { it.name == parsedName && it.author == parsedAuthor }
+        val effectiveUrl = sourceUrl.trim().ifEmpty { old?.sourceUrl ?: "" }
         val script = UserScript(
-            name = meta["name"] ?: "未命名脚本",
+            name = parsedName,
             description = meta["description"] ?: "",
             version = meta["version"] ?: "",
-            author = meta["author"] ?: "",
+            author = parsedAuthor,
             homepage = meta["homepage"] ?: "",
             rawScript = raw,
             enabled = true,
+            sourceUrl = effectiveUrl,
         )
-        val old = _scripts.value.firstOrNull { it.name == script.name && it.author == script.author }
         val result = sourceManager.load(script)
         result.fold(
             onSuccess = {
@@ -72,6 +86,7 @@ class ScriptStore(private val context: Context, private val sourceManager: Sourc
                 } else {
                     _scripts.value = _scripts.value + script
                 }
+                sourceManager.reorder(_scripts.value.map { it.id })
                 persist()
                 Result.success(Imported(script, old))
             },
@@ -79,69 +94,164 @@ class ScriptStore(private val context: Context, private val sourceManager: Sourc
         )
     }
 
-    /** Follow an update notice from the currently installed script, keeping its identity. */
+    /** Move a script up (`delta < 0`) or down (`delta > 0`) in priority order and persist. */
+    suspend fun move(id: String, delta: Int) = mutex.withLock {
+        val current = _scripts.value
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) return@withLock
+        val target = (idx + delta).coerceIn(0, current.lastIndex)
+        if (target == idx) return@withLock
+        val reordered = reorderList(current, idx, target)
+        _scripts.value = reordered
+        sourceManager.reorder(reordered.map { it.id })
+        persist()
+    }
+
+    /** Follow an update notice from an installed script, keeping its identity and priority slot. */
     suspend fun updateFromAlert(
         origin: UserScript,
         log: String,
         updateUrl: String?,
         fetch: suspend (String) -> String,
     ) {
-        // AppContainer dispatches these calls on its Main scope. Suppress repeated notices
-        // while a download is running (including a notice emitted by the replacement script).
+        // Suppress repeated notices while a download is running for the same script.
         if (!updating.add(origin.id)) return
         try {
-            mutex.withLock {
-                val old = _scripts.value.firstOrNull {
-                    it.id == origin.id && it.enabled && it.rawScript == origin.rawScript
-                } ?: return@withLock
-                val links = ScriptUpdateLinks.candidates(updateUrl, log)
-                if (links.isEmpty()) {
-                    _updateStatus.value = "${old.name}：更新提示中没有 HTTPS 下载地址"
-                    return@withLock
+            val old = mutex.withLock {
+                _scripts.value.firstOrNull {
+                    it.id == origin.id && it.rawScript == origin.rawScript
                 }
-                _updateStatus.value = "正在更新音源：${old.name}…"
-                var alreadyCurrent = false
-                for (link in links) {
-                    // A notice may contain a web page and a direct .js link. Try each one;
-                    // only a script declaring the same @name is eligible for replacement.
-                    val raw = try {
-                        fetch(link)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        continue
-                    }
-                    if (raw == old.rawScript) {
-                        alreadyCurrent = true
-                        continue
-                    }
-                    val meta = parseHeader(raw)
-                    if (meta["name"] != old.name) continue
-                    val replacement = old.copy(
-                        description = meta["description"] ?: old.description,
-                        version = meta["version"] ?: old.version,
-                        author = meta["author"] ?: old.author,
-                        homepage = meta["homepage"] ?: old.homepage,
-                        rawScript = raw,
-                    )
-                    if (sourceManager.load(replacement).isFailure) continue
-                    _scripts.value = _scripts.value.map { if (it.id == origin.id) replacement else it }
-                    persist()
-                    _updateStatus.value = "${old.name}：音源已自动更新至 v${replacement.version}"
-                    return@withLock
-                }
-                _updateStatus.value = if (alreadyCurrent) "${old.name}：已是最新音源"
-                    else "${old.name}：自动更新失败，已保留原音源"
+            } ?: return
+            val links = ScriptUpdateLinks.candidates(updateUrl, log)
+            if (links.isEmpty()) {
+                _updateStatus.value = "${old.name}：更新提示中没有 HTTPS 下载地址"
+                return
             }
+            _updateStatus.value = "正在更新音源：${old.name}…"
+            var alreadyCurrent = false
+            for (link in links) {
+                // A notice may contain a web page and a direct .js link. Try each one;
+                // only a script declaring the same @name is eligible for replacement.
+                val raw = try {
+                    fetch(link)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    continue
+                }
+                if (raw == old.rawScript) {
+                    alreadyCurrent = true
+                    continue
+                }
+                val meta = parseHeader(raw)
+                if (meta["name"] != old.name) continue
+                val applied = applyReplacement(old, raw, meta)
+                if (applied != null) {
+                    _updateStatus.value = "${old.name}：音源已自动更新至 v${applied.version}"
+                    return
+                }
+            }
+            _updateStatus.value = if (alreadyCurrent) "${old.name}：已是最新音源"
+            else "${old.name}：自动更新失败，已保留原音源"
         } finally {
             updating.remove(origin.id)
         }
     }
 
+    /**
+     * Check every installed script for updates on app launch (or manual check).
+     *
+     * - Scripts imported from a URL (`sourceUrl`) are re-fetched and updated in place when changed.
+     * - Disabled scripts without `sourceUrl` (and enabled ones on manual re-check) are probed in
+     *   an isolated runtime so their own `lx.send('updateAlert', ...)` checks also run.
+     */
+    suspend fun checkAllUpdates(
+        fetch: suspend (String) -> String,
+        probeAllWithoutUrl: Boolean = false,
+    ) {
+        val snapshot = mutex.withLock { _scripts.value }
+        if (snapshot.isEmpty()) return
+
+        if (snapshot.size > 1) {
+            _updateStatus.value = "正在检测全部 ${snapshot.size} 个音源更新…"
+        }
+
+        val updatedNames = Collections.synchronizedList(mutableListOf<String>())
+        coroutineScope {
+            snapshot.map { script ->
+                async {
+                    if (script.sourceUrl.isNotBlank()) {
+                        if (!updating.add(script.id)) return@async
+                        try {
+                            val raw = try {
+                                fetch(script.sourceUrl)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                return@async
+                            }
+                            if (raw == script.rawScript || raw.isBlank()) return@async
+                            val meta = parseHeader(raw)
+                            if (meta.isEmpty()) return@async
+                            val applied = applyReplacement(script, raw, meta)
+                            if (applied != null) {
+                                updatedNames.add(
+                                    applied.name + applied.version.takeIf { it.isNotBlank() }?.let { " v$it" }.orEmpty(),
+                                )
+                            }
+                        } finally {
+                            updating.remove(script.id)
+                        }
+                    } else if (!script.enabled || probeAllWithoutUrl) {
+                        runCatching { sourceManager.probeUpdateAlert(script) }
+                    }
+                }
+            }.awaitAll()
+        }
+
+        if (updatedNames.isNotEmpty()) {
+            _updateStatus.value = "已自动更新音源：${updatedNames.joinToString("、")}"
+        } else if (snapshot.size > 1 && _updateStatus.value == "正在检测全部 ${snapshot.size} 个音源更新…") {
+            _updateStatus.value = "已检测全部 ${snapshot.size} 个音源，均为最新"
+        }
+    }
+
+    private suspend fun applyReplacement(
+        origin: UserScript,
+        raw: String,
+        meta: Map<String, String>,
+    ): UserScript? = mutex.withLock {
+        val current = _scripts.value.firstOrNull {
+            it.id == origin.id && it.rawScript == origin.rawScript
+        } ?: return@withLock null
+        val replacement = current.copy(
+            name = meta["name"]?.takeIf { it.isNotBlank() } ?: current.name,
+            description = meta["description"] ?: current.description,
+            version = meta["version"] ?: current.version,
+            author = meta["author"] ?: current.author,
+            homepage = meta["homepage"] ?: current.homepage,
+            rawScript = raw,
+        )
+        if (current.enabled) {
+            if (sourceManager.load(replacement).isFailure) return@withLock null
+        }
+        _scripts.value = _scripts.value.map { if (it.id == origin.id) replacement else it }
+        if (current.enabled) {
+            sourceManager.reorder(_scripts.value.map { it.id })
+        }
+        persist()
+        replacement
+    }
+
     suspend fun setEnabled(id: String, enabled: Boolean) = mutex.withLock {
         val script = _scripts.value.firstOrNull { it.id == id } ?: return@withLock
         _scripts.value = _scripts.value.map { if (it.id == id) it.copy(enabled = enabled) else it }
-        if (enabled) sourceManager.load(script.copy(enabled = true)) else sourceManager.unload(id)
+        if (enabled) {
+            sourceManager.load(script.copy(enabled = true))
+            sourceManager.reorder(_scripts.value.map { it.id })
+        } else {
+            sourceManager.unload(id)
+        }
         persist()
     }
 
@@ -156,6 +266,15 @@ class ScriptStore(private val context: Context, private val sourceManager: Sourc
     companion object {
         private val headerBlock = Regex("""/\*[\s\S]*?\*/""")
         private val tagLine = Regex("""@(\w+)\s+(.+)""")
+
+        /** Move the item at [fromIndex] to [toIndex], returning a new list. */
+        fun <T> reorderList(list: List<T>, fromIndex: Int, toIndex: Int): List<T> {
+            if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return list
+            val mutable = list.toMutableList()
+            val item = mutable.removeAt(fromIndex)
+            mutable.add(toIndex, item)
+            return mutable
+        }
 
         /** Parse the leading KDoc-style header of an lx v4 script (@name / @version / etc). */
         fun parseHeader(raw: String): Map<String, String> {

@@ -25,8 +25,11 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HighQuality
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SurroundSound
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.OutlinedTextField
@@ -521,7 +524,7 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
 
         Section("自定义音源") {
             Text(
-                "粘贴 URL 自动远程拉取；直接粘贴脚本则按 JS 代码导入；或上传 .js 文件；扫码可在手机/电脑操作。",
+                "粘贴 URL 自动远程拉取；直接粘贴脚本则按 JS 代码导入；或上传 .js 文件；扫码可在手机/电脑操作。多音源按列表顺序优先使用，可上下调整位置；每次启动自动检测全部音源更新。",
                 color = AppColors.TextMuted,
                 fontSize = 12.sp,
             )
@@ -577,6 +580,23 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                 ) {
                     Icon(Icons.Filled.QrCode2, contentDescription = "扫码导入", modifier = Modifier.size(22.dp))
                 }
+                if (scripts.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    TvPill(
+                        onClick = {
+                            appContainer.appScope.launch {
+                                appContainer.checkAllScriptUpdates(probeAllWithoutUrl = true)
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("检测更新", fontSize = 13.sp)
+                        }
+                    }
+                }
             }
             status?.let { Text(it, color = AppColors.TextSecondary, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
             scriptUpdateStatus?.let { Text(it, color = AppColors.TextSecondary, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
@@ -586,24 +606,29 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                 Text("尚未导入任何脚本", color = AppColors.TextMuted, fontSize = 13.sp)
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    scripts.forEach { s ->
-                        // Two side-by-side focusables (toggle area + delete pill). The delete
-                        // path used to live on the UI's rememberCoroutineScope, which gets
-                        // cancelled when the user navigates away mid-click; route through
-                        // appContainer.appScope so the unload + filter + persist sequence
-                        // can't be interrupted between steps.
+                    scripts.forEachIndexed { idx, s ->
+                        // Side-by-side focusables (toggle area + optional up/down reorder pills + delete pill).
+                        // Route mutations through appContainer.appScope so navigating away mid-click
+                        // can't interrupt the reorder/unload/persist sequence.
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             TvFocusable(
-                                onClick = { scope.launch { appContainer.scriptStore.setEnabled(s.id, !s.enabled) } },
+                                onClick = { appContainer.appScope.launch { appContainer.scriptStore.setEnabled(s.id, !s.enabled) } },
                                 modifier = Modifier.weight(1f),
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Text(
+                                        "#${idx + 1}",
+                                        color = if (idx == 0 && s.enabled) AppColors.AccentGreen else AppColors.TextMuted,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.width(28.dp),
+                                    )
                                     Column(Modifier.weight(1f)) {
                                         Text(s.name, color = AppColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                                         Text("v${s.version}  ${s.author}", color = AppColors.TextMuted, fontSize = 12.sp)
@@ -615,7 +640,41 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
                                     )
                                 }
                             }
-                            Spacer(Modifier.width(12.dp))
+                            if (scripts.size > 1) {
+                                Spacer(Modifier.width(8.dp))
+                                TvPill(
+                                    onClick = {
+                                        if (idx > 0) {
+                                            appContainer.appScope.launch { appContainer.scriptStore.move(s.id, -1) }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.KeyboardArrowUp,
+                                        contentDescription = "上移",
+                                        tint = if (idx > 0) AppColors.TextPrimary else AppColors.TextMuted.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                TvPill(
+                                    onClick = {
+                                        if (idx < scripts.lastIndex) {
+                                            appContainer.appScope.launch { appContainer.scriptStore.move(s.id, 1) }
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.KeyboardArrowDown,
+                                        contentDescription = "下移",
+                                        tint = if (idx < scripts.lastIndex) AppColors.TextPrimary else AppColors.TextMuted.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(10.dp))
                             TvPill(
                                 onClick = { pendingDelete = s },
                                 accent = AppColors.Danger,
@@ -772,7 +831,7 @@ private fun importInput(scope: kotlinx.coroutines.CoroutineScope, input: String,
         onStatus(if (isUrl) "正在下载脚本…" else "正在导入脚本…")
         val result = runCatching {
             val raw = if (isUrl) appContainer.fetchText(trimmed) else trimmed
-            appContainer.scriptStore.import(raw).getOrThrow()
+            appContainer.scriptStore.import(raw, sourceUrl = if (isUrl) trimmed else "").getOrThrow()
         }
         onStatus(result.fold({ it.message }, { "导入失败：${it.message}" }))
     }
@@ -781,11 +840,12 @@ private fun importInput(scope: kotlinx.coroutines.CoroutineScope, input: String,
 // Kept for backwards-compat callers that already exist; just delegates.
 private fun importFromUrl(scope: kotlinx.coroutines.CoroutineScope, url: String, onStatus: (String) -> Unit) {
     if (url.isBlank()) return
+    val trimmed = url.trim()
     scope.launch {
         onStatus("正在导入…")
         val result = runCatching {
-            val raw = appContainer.fetchText(url.trim())
-            appContainer.scriptStore.import(raw).getOrThrow()
+            val raw = appContainer.fetchText(trimmed)
+            appContainer.scriptStore.import(raw, sourceUrl = trimmed).getOrThrow()
         }
         onStatus(result.fold({ it.message }, { "导入失败：${it.message}" }))
     }

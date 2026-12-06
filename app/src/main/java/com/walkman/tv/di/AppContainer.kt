@@ -231,23 +231,35 @@ class AppContainer(val appContext: Context) {
     }
 
     /** Bounded HTTPS download for automatic script replacement. Never logs the URL (it may contain a key). */
-    private suspend fun fetchScriptUpdate(url: String): String = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val request = okhttp3.Request.Builder().url(url).build()
-        httpClient.newCall(request).execute().use { response ->
-            if (response.request.url.scheme != "https" || !response.isSuccessful) {
-                throw IllegalStateException("无法下载更新脚本")
+    private suspend fun fetchScriptUpdate(url: String): String = fetchBoundedScript(url, requireHttps = true)
+
+    /** Bounded download for user-configured script source URLs (supports http/https). */
+    private suspend fun fetchScriptSource(url: String): String = fetchBoundedScript(url, requireHttps = false)
+
+    private suspend fun fetchBoundedScript(url: String, requireHttps: Boolean): String =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            val request = okhttp3.Request.Builder().url(url).build()
+            httpClient.newCall(request).execute().use { response ->
+                val schemeOk = !requireHttps || response.request.url.scheme == "https"
+                if (!schemeOk || !response.isSuccessful) {
+                    throw IllegalStateException("无法下载更新脚本")
+                }
+                val stream = response.body?.byteStream() ?: throw IllegalStateException("更新脚本为空")
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    if (out.size() + count > 1024 * 1024) throw IllegalStateException("更新脚本过大")
+                    out.write(buffer, 0, count)
+                }
+                out.toString(Charsets.UTF_8.name())
             }
-            val stream = response.body?.byteStream() ?: throw IllegalStateException("更新脚本为空")
-            val out = java.io.ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (true) {
-                val count = stream.read(buffer)
-                if (count < 0) break
-                if (out.size() + count > 1024 * 1024) throw IllegalStateException("更新脚本过大")
-                out.write(buffer, 0, count)
-            }
-            out.toString(Charsets.UTF_8.name())
         }
+
+    /** Check all installed custom audio sources for updates. */
+    suspend fun checkAllScriptUpdates(probeAllWithoutUrl: Boolean = true) {
+        scriptStore.checkAllUpdates(::fetchScriptSource, probeAllWithoutUrl = probeAllWithoutUrl)
     }
 
     /** Load persisted data and wire settings → playback. Called once at startup. */
@@ -275,6 +287,10 @@ class AppContainer(val appContext: Context) {
                 }
             }
             scriptStore.loadAll()
+            // Every app launch checks all installed audio sources for updates in the background.
+            appScope.launch {
+                scriptStore.checkAllUpdates(::fetchScriptSource, probeAllWithoutUrl = false)
+            }
             searchHistoryStore.load()
             coverCache.loadAll()
             downloadStore.loadAll()

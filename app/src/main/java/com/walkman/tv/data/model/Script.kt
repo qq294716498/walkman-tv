@@ -15,6 +15,7 @@ data class UserScript(
     val rawScript: String,
     val importedAt: Long = System.currentTimeMillis(),
     val enabled: Boolean = true,
+    val sourceUrl: String = "",
 )
 
 /** Capabilities a script reports via `lx.send('inited', { sources })`. */

@@ -32,6 +32,7 @@ class SourceManager(
         val capabilities: ScriptCapabilities,
     )
 
+    private val loadedLock = Any()
     private val _loaded = MutableStateFlow<List<LoadedScript>>(emptyList())
     val loaded: StateFlow<List<LoadedScript>> = _loaded.asStateFlow()
 
@@ -48,12 +49,15 @@ class SourceManager(
         }
         return try {
             val caps = runtime.load()
-            val previous = _loaded.value.firstOrNull { it.script.id == script.id }
-            val next = _loaded.value.toMutableList()
-            val index = next.indexOfFirst { it.script.id == script.id }
-            val loaded = LoadedScript(script, runtime, caps)
-            if (index >= 0) next[index] = loaded else next.add(loaded)
-            _loaded.value = next
+            val previous = synchronized(loadedLock) {
+                val prev = _loaded.value.firstOrNull { it.script.id == script.id }
+                val next = _loaded.value.toMutableList()
+                val index = next.indexOfFirst { it.script.id == script.id }
+                val loaded = LoadedScript(script, runtime, caps)
+                if (index >= 0) next[index] = loaded else next.add(loaded)
+                _loaded.value = next
+                prev
+            }
             previous?.runtime?.destroy()
             Result.success(caps)
         } catch (e: Exception) {
@@ -64,8 +68,45 @@ class SourceManager(
     }
 
     fun unload(scriptId: String) {
-        _loaded.value.firstOrNull { it.script.id == scriptId }?.runtime?.destroy()
-        _loaded.value = _loaded.value.filter { it.script.id != scriptId }
+        val removed = synchronized(loadedLock) {
+            val prev = _loaded.value.firstOrNull { it.script.id == scriptId }
+            _loaded.value = _loaded.value.filter { it.script.id != scriptId }
+            prev
+        }
+        removed?.runtime?.destroy()
+    }
+
+    /** Reorder loaded scripts to match [orderedIds] priority order. */
+    fun reorder(orderedIds: List<String>) {
+        val orderMap = orderedIds.withIndex().associate { it.value to it.index }
+        synchronized(loadedLock) {
+            _loaded.value = _loaded.value.sortedBy { orderMap[it.script.id] ?: Int.MAX_VALUE }
+        }
+    }
+
+    /** True if at least one loaded script capable of `musicUrl` is not in [excludeScriptIds]. */
+    fun hasAlternativeScript(excludeScriptIds: Set<String>): Boolean =
+        _loaded.value.any { ls ->
+            ls.script.id !in excludeScriptIds &&
+                ls.capabilities.sources.values.any { "musicUrl" in it.actions }
+        }
+
+    /**
+     * Temporarily evaluate a disabled script in an isolated runtime just long enough for it
+     * to emit `updateAlert` on startup, without adding it to the active playback pool.
+     */
+    suspend fun probeUpdateAlert(script: UserScript, waitMs: Long = 5_000L) {
+        val alertReceived = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val runtime = JsScriptRuntime(script, preload, http) { log, url ->
+            onUpdateAlert?.invoke(script, log, url)
+            alertReceived.complete(Unit)
+        }
+        try {
+            runCatching { runtime.load(timeoutMs = 8_000L) }
+            kotlinx.coroutines.withTimeoutOrNull(waitMs) { alertReceived.await() }
+        } finally {
+            runtime.destroy()
+        }
     }
 
     private fun scriptsFor(source: SourceID, action: String): List<LoadedScript> =
@@ -77,16 +118,21 @@ class SourceManager(
     /**
      * Resolve a play URL with minimal upstream script requests (avoids triggering rate limits on
      * third-party LX source servers):
-     * 1. Original platform's user scripts along a compacted quality ladder.
+     * 1. Original platform's user scripts along a compacted quality ladder (in user-configured order).
      * 2. For Qishui (`qs`), try plaintext direct audio before cross-platform script fallback when
      *    no `qs` script succeeded (uses 0 user-source quota).
      * 3. Cross-platform candidates (at most 1 best match per platform, max 4) respecting each
      *    candidate's declared `qualities` so 128k/320k tracks don't waste 5+ high-tier probes.
      * 4. Built-in direct fallback as last resort when [fallbackEnabled] is true.
      */
-    suspend fun resolveMusicURL(track: Track, quality: Quality? = null): ResolvedTrack {
+    suspend fun resolveMusicURL(
+        track: Track,
+        quality: Quality? = null,
+        excludeScriptIds: Set<String> = emptySet(),
+    ): ResolvedTrack {
         val preferred = quality ?: Quality.MASTER
         val originalScripts = scriptsFor(track.source, "musicUrl")
+            .filter { it.script.id !in excludeScriptIds }
         val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
 
         // 1. Original platform scripts (compacted quality ladder)
@@ -98,12 +144,14 @@ class SourceManager(
                 if ((ls.script.id to track.source) in timedOutScriptSources) break
                 runCatching { resolveViaScript(track, tier, ls) }
                     .onSuccess { url ->
+                        val switchedScript = scriptIdx > 0 || excludeScriptIds.isNotEmpty()
                         val warn = when {
-                            scriptIdx > 0 -> "已切换到音源「${ls.script.name}」"
+                            switchedScript && tier != preferred -> "已切换到音源「${ls.script.name}」（${tier.displayName}）"
+                            switchedScript -> "已切换到音源「${ls.script.name}」"
                             tier != preferred -> "${preferred.displayName} 不可用，已自动降档至 ${tier.displayName}"
                             else -> null
                         }
-                        return ResolvedTrack(url, ResolveOrigin.Script(ls.script.name), tier, warn)
+                        return ResolvedTrack(url, ResolveOrigin.Script(ls.script.name, ls.script.id), tier, warn)
                     }
                     .onFailure {
                         Log.d(TAG, "script '${ls.script.name}' ${track.source.key}@${tier.key} failed: ${it.message}")
@@ -135,6 +183,7 @@ class SourceManager(
 
         for (alt in alternatives) {
             val altScripts = scriptsFor(alt.source, "musicUrl")
+                .filter { it.script.id !in excludeScriptIds }
             for (altLs in altScripts) {
                 if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
                 val scriptQs = altLs.capabilities.sources[alt.source]?.qualities?.toSet() ?: emptySet()
@@ -147,7 +196,7 @@ class SourceManager(
                                 append("已换到 ${alt.source.displayName} 播放")
                                 if (tier != preferred) append("（${tier.displayName}）")
                             }
-                            return ResolvedTrack(url, ResolveOrigin.OtherSource(alt.source), tier, warn)
+                            return ResolvedTrack(url, ResolveOrigin.OtherSource(alt.source, altLs.script.id), tier, warn)
                         }
                         .onFailure {
                             Log.d(TAG, "other-source ${alt.source.key} '${altLs.script.name}' @${tier.key} failed: ${it.message}")
@@ -216,21 +265,71 @@ class SourceManager(
 
     /**
      * Background quality upgrade lookup: called after playback has already started at a downgraded
-     * [currentQuality] (< [preferred]). Searches other platforms for a track with the **same title**
-     * (and compatible duration so seeking to the current position stays aligned) and resolves the
-     * **highest playable** quality tier strictly above [currentQuality] (short-circuiting only once
-     * [preferred] itself is reached).
+     * [currentQuality] (< [preferred]).
+     *
+     * When [currentQuality] is below SQ (`FLAC`, i.e. 128k/320k), automatically tries secondary
+     * audio source scripts (2nd, 3rd, …) directly on [track.source] first, and prioritizes
+     * secondary scripts ahead of [currentScriptId] when searching other platforms for a track with
+     * the **same title** (and compatible duration so seeking to the current position stays aligned).
+     * Resolves the **highest playable** quality tier strictly above [currentQuality]
+     * (short-circuiting only once [preferred] itself is reached).
      */
     suspend fun findHigherQualityUpgrade(
         track: Track,
         preferred: Quality,
         currentQuality: Quality,
         excludeSource: SourceID? = null,
+        currentScriptId: String? = null,
     ): ResolvedTrack? {
         val currentRank = Quality.rank(currentQuality)
         val preferredRank = Quality.rank(preferred)
         if (currentRank <= preferredRank) return null
 
+        val belowSq = isBelowSq(currentQuality)
+        val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
+        var best: ResolvedTrack? = null
+        var bestRank = currentRank
+
+        // Phase 1: When current quality is below SQ (< FLAC), try secondary audio sources on the
+        // original platform first (exact track match, zero cross-platform search overhead).
+        if (belowSq) {
+            val secondaryOriginalScripts = scriptsFor(track.source, "musicUrl")
+                .filter { it.script.id != currentScriptId }
+            for (ls in secondaryOriginalScripts) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if ((ls.script.id to track.source) in timedOutScriptSources) continue
+                val scriptQs = ls.capabilities.sources[track.source]?.qualities?.toSet() ?: emptySet()
+                val higherTiers = compactProbeTiers(preferred, track.qualities.toSet(), scriptQs)
+                    .filter { Quality.rank(it) < bestRank }
+                for (tier in higherTiers) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if ((ls.script.id to track.source) in timedOutScriptSources) break
+                    val res = runCatching { resolveViaScript(track, tier, ls) }
+                    res.onSuccess { url ->
+                        val tierRank = Quality.rank(tier)
+                        if (tierRank < bestRank) {
+                            bestRank = tierRank
+                            best = ResolvedTrack(
+                                url = url,
+                                origin = ResolveOrigin.Script(ls.script.name, ls.script.id),
+                                quality = tier,
+                                warning = null,
+                            )
+                            if (bestRank <= preferredRank) return best
+                        }
+                    }.onFailure {
+                        if (it is kotlinx.coroutines.CancellationException) throw it
+                        Log.d(TAG, "secondary-script upgrade ${track.source.key} '${ls.script.name}' @${tier.key} failed: ${it.message}")
+                        if (it is JsScriptRuntime.ScriptTimeoutException) {
+                            timedOutScriptSources.add(ls.script.id to track.source)
+                        }
+                    }
+                    if (res.isSuccess) break
+                }
+            }
+        }
+
+        // Phase 2: Cross-platform search (prioritizing secondary scripts when below SQ).
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val alternatives = runCatching { otherSourceFinder.findMatches(track) }
             .getOrDefault(emptyList())
@@ -241,15 +340,16 @@ class SourceManager(
             }
             .take(4)
 
-        if (alternatives.isEmpty()) return null
-
-        val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
-        var best: ResolvedTrack? = null
-        var bestRank = currentRank
+        if (alternatives.isEmpty()) return best
 
         for (alt in alternatives) {
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val altScripts = scriptsFor(alt.source, "musicUrl")
+            val allAltScripts = scriptsFor(alt.source, "musicUrl")
+            val altScripts = if (belowSq && currentScriptId != null) {
+                prioritizeSecondaryScripts(allAltScripts, currentScriptId)
+            } else {
+                allAltScripts
+            }
             for (altLs in altScripts) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
@@ -267,7 +367,7 @@ class SourceManager(
                             bestRank = tierRank
                             best = ResolvedTrack(
                                 url = url,
-                                origin = ResolveOrigin.OtherSource(alt.source),
+                                origin = ResolveOrigin.OtherSource(alt.source, altLs.script.id),
                                 quality = tier,
                                 warning = null,
                             )
@@ -379,6 +479,20 @@ class SourceManager(
 
     companion object {
         private const val TAG = "SourceManager"
+
+        /** True when [quality] is below SQ (`FLAC`), i.e. 320k (HQ) or 128k (STD). */
+        fun isBelowSq(quality: Quality): Boolean = Quality.rank(quality) > Quality.rank(Quality.FLAC)
+
+        /** Move scripts other than [currentScriptId] ahead while preserving relative priority order. */
+        fun <T> prioritizeSecondary(items: List<T>, currentScriptId: String?, idOf: (T) -> String): List<T> {
+            if (currentScriptId == null || items.size <= 1) return items
+            return items.filter { idOf(it) != currentScriptId } + items.filter { idOf(it) == currentScriptId }
+        }
+
+        private fun prioritizeSecondaryScripts(
+            scripts: List<LoadedScript>,
+            currentScriptId: String,
+        ): List<LoadedScript> = prioritizeSecondary(scripts, currentScriptId) { it.script.id }
 
         /**
          * Pick the starting playback tier for a track.

@@ -7,15 +7,18 @@ import com.walkman.tv.data.model.Track
 /** How a play URL was produced — surfaced to the UI for transparency (iOS `ResolveOrigin`). */
 sealed interface ResolveOrigin {
     val label: String
+    val scriptIdOrNull: String? get() = null
 
-    data class Script(val name: String) : ResolveOrigin {
+    data class Script(val name: String, val scriptId: String = "") : ResolveOrigin {
         override val label get() = "脚本: $name"
+        override val scriptIdOrNull: String? get() = scriptId.ifEmpty { null }
     }
     data object DirectFallback : ResolveOrigin {
         override val label get() = "内置直连"
     }
-    data class OtherSource(val source: SourceID) : ResolveOrigin {
+    data class OtherSource(val source: SourceID, val scriptId: String? = null) : ResolveOrigin {
         override val label get() = "换源: ${source.displayName}"
+        override val scriptIdOrNull: String? get() = scriptId?.ifEmpty { null }
     }
     data object LocalFile : ResolveOrigin {
         override val label get() = "本地"
