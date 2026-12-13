@@ -26,6 +26,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,24 +77,9 @@ class PlaybackController(
     private val _audioLevel = MutableStateFlow(0f)
     val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
 
-    /** Last quality the cascade settled on for the current track — used by [onPlayerError]
-     *  to decide which tier to step down from on format-reject errors. */
-    private var lastAttemptedQuality: Quality? = null
-
-    /** Script ID that produced the currently playing stream (null for local/direct). */
-    private var currentScriptId: String? = null
-
-    /** Script IDs that already failed playback on the current track; cleared on track switch. */
-    private val failedScriptIds = LinkedHashSet<String>()
-
-    /** Number of consecutive network-error retries on the current track. Reset to 0 on a
-     *  successful play, on a fresh playAt(), or once we've given up and skipped to next. */
-    private var networkRetryCount: Int = 0
-
-    /** Number of consecutive *tracks* that have failed back-to-back (resolve failed or an
-     *  unrecoverable player error). Auto-skip to next on each failure; stop only once this hits
-     *  [MAX_CONSECUTIVE_FAILURES]. Reset to 0 when any track actually reaches READY, and on a
-     *  fresh user-initiated queue. Distinct from [networkRetryCount], which retries one track. */
+    private var recovery = PlaybackRecovery()
+    private var activeStream: ResolvedTrack? = null
+    private var historyRecorded = false
     private var consecutiveFailures: Int = 0
 
     /**
@@ -131,31 +118,15 @@ class PlaybackController(
     private val appContext = context.applicationContext
 
     private companion object {
-        /** ExoPlayer error codes that indicate the URL was fetched fine but the bytes can't be
-         *  decoded — i.e. a format-level rejection. Spec §3 calls for one-tier cascade here. */
-        val FORMAT_REJECT_CODES = setOf(
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
-            PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
-            PlaybackException.ERROR_CODE_DECODING_FAILED,
-            PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
-        )
-
         /** ExoPlayer error codes that point at transient network issues — connection drops,
          *  flaky CDN, expired URL on a paused track, etc. Worth retrying a few times before
          *  giving up on the track. */
         val NETWORK_RETRY_CODES = setOf(
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
             PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
-            PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE,
             PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
         )
-        const val MAX_NETWORK_RETRIES = 3
 
         /** Stop auto-skipping once this many tracks fail back-to-back (a whole playlist of dead
          *  links shouldn't spin forever). */
@@ -309,6 +280,8 @@ class PlaybackController(
 
     private fun cancelBackgroundPlaybackJobs() {
         playbackGeneration++
+        queueEndLoadJob?.cancel()
+        queueEndLoadJob = null
         probeJob?.cancel()
         probeJob = null
         qualityUpgradeJob?.cancel()
@@ -319,37 +292,26 @@ class PlaybackController(
         stallWatchdogJob = null
     }
 
-    private fun nextLowerQuality(q: Quality): Quality {
-        val full = Quality.orderedHighToLow
-        val idx = full.indexOf(q)
-        return if (idx >= 0 && idx + 1 < full.size) full[idx + 1] else Quality.K128
-    }
-
-    /**
-     * When the currently playing script stream fails or stalls, try the next available audio
-     * source script in the background before downgrading quality or skipping the track.
-     */
-    private fun tryNextAudioSource(reason: String, resumePositionMs: Long = 0L): Boolean {
-        val idx = _state.value.index
-        if (idx < 0 || _state.value.queue.getOrNull(idx) == null) return false
-        val failedId = currentScriptId ?: return false
-        failedScriptIds.add(failedId)
-        if (!sources.hasAlternativeScript(failedScriptIds)) return false
-        android.util.Log.w(
-            "PlaybackController",
-            "script $failedId failed ($reason); switching to next audio source in background",
+    private fun recoverStream(reason: String, transient: Boolean, position: Long) {
+        val stream = activeStream ?: return
+        val track = _state.value.currentTrack ?: return
+        activeStream = null
+        val attempt = recovery.afterFailure(
+            track.source, stream, transient, sources::hasAlternativeScript,
         )
-        networkRetryCount = 0
-        _state.value = _state.value.copy(
-            warning = "当前音源$reason，正在后台尝试备用音源…",
-        )
-        playAt(
-            index = idx,
-            qualityCap = null,
-            resumePositionMs = resumePositionMs,
-            excludeScriptIds = failedScriptIds.toSet(),
-        )
-        return true
+        if (attempt == null) {
+            failAndAdvance(reason)
+            return
+        }
+        player.stop()
+        val message = when {
+            attempt.delayMs > 0 -> "网络不稳定，正在重试…"
+            Quality.rank(attempt.quality) > Quality.rank(stream.quality) ->
+                "$reason，已降档至 ${attempt.quality.displayName}"
+            else -> "$reason，正在尝试其他音源…"
+        }
+        _state.value = _state.value.copy(warning = message)
+        playAt(_state.value.index, attempt.quality, position, attempt.excludedScripts, attempt.delayMs)
     }
 
     private fun armStallWatchdog() {
@@ -366,21 +328,7 @@ class PlaybackController(
             val stuckAtStart = player.currentPosition.coerceAtLeast(0L) == startPos && !player.isPlaying
             if (!stillBuffering && !stuckAtStart) return@launch
 
-            if (tryNextAudioSource("缓冲超时", resumePositionMs = startPos)) return@launch
-
-            val current = lastAttemptedQuality
-            if (current != null && current != Quality.K128) {
-                val below = nextLowerQuality(current)
-                android.util.Log.w("PlaybackController", "stream stalled @ ${current.key}; stepping down to ${below.key}")
-                _state.value = _state.value.copy(
-                    warning = "${current.displayName} 缓冲超时，已自动降档至 ${below.displayName}",
-                )
-                networkRetryCount = 0
-                playAt(_state.value.index, qualityCap = below, resumePositionMs = startPos)
-            } else {
-                android.util.Log.w("PlaybackController", "stream stalled on ${track.name}; skipping")
-                failAndAdvance("缓冲超时")
-            }
+            recoverStream("缓冲超时", transient = false, position = startPos)
         }
     }
 
@@ -388,10 +336,21 @@ class PlaybackController(
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.value = _state.value.copy(isPlaying = isPlaying)
-                if (isPlaying) stallWatchdogJob?.cancel()
+                if (isPlaying) {
+                    stallWatchdogJob?.cancel()
+                    if (!_state.value.isMv && activeStream != null && !historyRecorded) {
+                        historyRecorded = true
+                        _state.value.currentTrack?.let { onTrackStarted?.invoke(it) }
+                    }
+                }
                 // Pause: drop the audio level immediately so the waveform settles instead
                 // of holding whatever amplitude the last decoded chunk reported.
                 if (!isPlaying) _audioLevel.value = 0f
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) stallWatchdogJob?.cancel()
+                else if (player.playbackState == Player.STATE_BUFFERING) armStallWatchdog()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -404,98 +363,19 @@ class PlaybackController(
                     if (_state.value.isMv) exitMv() else handleEnded()
                 }
                 if (playbackState == Player.STATE_READY) {
-                    // A track actually started — clear the consecutive-failure streak.
-                    consecutiveFailures = 0
                     _state.value = _state.value.copy(durationMs = player.duration.coerceAtLeast(0))
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Format/codec rejections or broken high-tier stream responses (403/404/HTML error page)
-                // first try a backup audio source if configured, then step down one quality tier
-                // without mutating preferredQuality — so the next track still starts from preferredQuality.
-                val isImmediateDowngrade = error.errorCode in FORMAT_REJECT_CODES ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE
-                val current = lastAttemptedQuality
-                val track = _state.value.currentTrack
-                if (isImmediateDowngrade && track != null) {
-                    if (tryNextAudioSource("无法播放")) return
-                    if (current != null && current != Quality.K128) {
-                        val below = nextLowerQuality(current)
-                        android.util.Log.w(
-                            "PlaybackController",
-                            "stream reject @ ${current.key} (${error.errorCodeName}); re-cascading from ${below.key}",
-                        )
-                        _state.value = _state.value.copy(
-                            warning = "${current.displayName} 播放失败，已降档至 ${below.displayName}",
-                        )
-                        networkRetryCount = 0
-                        playAt(_state.value.index, qualityCap = below)
-                        return
-                    }
-                }
-                // Transient network — try backup audio source immediately if one exists; otherwise
-                // exponential backoff retry up to MAX_NETWORK_RETRIES before stepping down / skipping.
-                if (error.errorCode in NETWORK_RETRY_CODES && track != null) {
-                    if (tryNextAudioSource("连接失败")) return
-                    if (networkRetryCount < MAX_NETWORK_RETRIES) {
-                        networkRetryCount++
-                        val delayMs = 500L shl (networkRetryCount - 1) // 500ms / 1s / 2s
-                        android.util.Log.w(
-                            "PlaybackController",
-                            "network error (${error.errorCodeName}); retry ${networkRetryCount}/$MAX_NETWORK_RETRIES in ${delayMs}ms",
-                        )
-                        _state.value = _state.value.copy(
-                            warning = "网络不稳定，正在重试 ($networkRetryCount/$MAX_NETWORK_RETRIES)…",
-                            resolving = true,
-                            error = null,
-                        )
-                        val trackIdAtRetry = track.id
-                        scope.launch {
-                            kotlinx.coroutines.delay(delayMs)
-                            // Guard: user may have skipped to a different track during the delay.
-                            if (_state.value.currentTrack?.id == trackIdAtRetry) {
-                                playAt(_state.value.index, qualityCap = lastAttemptedQuality)
-                            }
-                        }
-                        return
-                    }
-                    if (current != null && current != Quality.K128) {
-                        val below = nextLowerQuality(current)
-                        android.util.Log.w(
-                            "PlaybackController",
-                            "network retries exhausted @ ${current.key}; stepping down to ${below.key}",
-                        )
-                        networkRetryCount = 0
-                        _state.value = _state.value.copy(
-                            warning = "${current.displayName} 加载失败，已降档至 ${below.displayName}",
-                        )
-                        playAt(_state.value.index, qualityCap = below)
-                        return
-                    }
-                    // Retries exhausted at lowest tier — this track has failed; auto-skip.
-                    android.util.Log.w(
-                        "PlaybackController",
-                        "network retries exhausted on ${track.name}; skipping to next",
-                    )
-                    failAndAdvance("网络不稳定")
+                if (_state.value.isMv) {
+                    exitMv()
                     return
                 }
-                // Any other error — try backup audio source first, then step down once before skipping.
-                if (track != null) {
-                    if (tryNextAudioSource("播放异常")) return
-                    if (current != null && current != Quality.K128) {
-                        val below = nextLowerQuality(current)
-                        networkRetryCount = 0
-                        _state.value = _state.value.copy(
-                            warning = "${current.displayName} 播放异常，已降档至 ${below.displayName}",
-                        )
-                        playAt(_state.value.index, qualityCap = below)
-                        return
-                    }
-                }
-                failAndAdvance(error.errorCodeName)
+                recoverStream(
+                    error.errorCodeName, error.errorCode in NETWORK_RETRY_CODES,
+                    player.currentPosition.coerceAtLeast(0L),
+                )
             }
         })
         startPositionTicker()
@@ -556,25 +436,25 @@ class PlaybackController(
         val idx = _state.value.index
         if (idx < 0 || _state.value.queue.getOrNull(idx) == null) return
         val resumePos = player.currentPosition.coerceAtLeast(0L)
+        recovery = PlaybackRecovery()
         playAt(idx, qualityCap = quality, resumePositionMs = resumePos)
     }
 
-    fun playAt(
+    fun playAt(index: Int) = playAt(index, qualityCap = null)
+
+    private fun playAt(
         index: Int,
-        qualityCap: Quality? = null,
+        qualityCap: Quality?,
         resumePositionMs: Long = 0L,
         excludeScriptIds: Set<String> = emptySet(),
+        retryDelayMs: Long = 0,
     ) {
         val track = _state.value.queue.getOrNull(index) ?: return
         val isFreshAttempt = qualityCap == null && excludeScriptIds.isEmpty()
-        // Fresh attempt (no cap and no excluded scripts) clears the last-attempted memory,
-        // failed-script set, and network retry counter; cascade/failover retries keep them
-        // so [onPlayerError] can keep stepping down or trying the next audio source.
+        activeStream = null
         if (isFreshAttempt) {
-            lastAttemptedQuality = null
-            currentScriptId = null
-            failedScriptIds.clear()
-            networkRetryCount = 0
+            recovery = PlaybackRecovery()
+            historyRecorded = false
             // Silence the previous song right away. Resolving can take a long time with a slow or
             // dead source (every quality tier × 15s script timeout, then other-platform lookups),
             // and the old track playing on under the new title looked like "切歌没成功".
@@ -582,7 +462,7 @@ class PlaybackController(
             _state.value = _state.value.copy(positionMs = 0)
         }
         val effectivePreferred = qualityCap ?: preferredQuality
-        val preservedWarning = if (excludeScriptIds.isNotEmpty()) _state.value.warning else null
+        val preservedWarning = if (recovery.recovering) _state.value.warning else null
         _state.value = _state.value.copy(
             index = index,
             resolving = true,
@@ -596,16 +476,21 @@ class PlaybackController(
         if (isFreshAttempt) loadLyrics(track)
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
+        val session = recovery
+        val generation = playbackGeneration
         resolveJob = scope.launch {
+            if (retryDelayMs > 0) delay(retryDelayMs)
             // Local fast-path: downloaded tracks + SAF-imported tracks skip the online cascade.
             // localUrlResolver is set up at AppContainer init time.
-            val localUrl = runCatching { localUrlResolver?.invoke(track) }.getOrNull()
+            val localUrl = if (session.recovering) null else runCatching { localUrlResolver?.invoke(track) }.getOrNull()
+            ensureActive()
             // App-private playback cache fast-path (when user didn't explicitly switch quality or failover).
             val cached = if (localUrl == null && isFreshAttempt) {
                 runCatching { cacheStore?.findCached(track) }.getOrNull()
             } else {
                 null
             }
+            ensureActive()
             val resolved = when {
                 localUrl != null -> Result.success(
                     ResolvedTrack(
@@ -624,9 +509,16 @@ class PlaybackController(
                     ),
                 )
                 else -> runCatching {
-                    sources.resolveMusicURL(track, effectivePreferred, excludeScriptIds = excludeScriptIds)
+                    sources.resolveMusicURL(
+                        track, effectivePreferred,
+                        excludeScriptIds = excludeScriptIds,
+                        excludeDirectSources = session.excludedDirectSources,
+                        excludeUrls = session.rejectedUrls,
+                    )
                 }
             }
+            ensureActive()
+            if (generation != playbackGeneration) return@launch
             val isFromCache = localUrl == null && cached != null
             runCatching {
                 playResolvedOrFail(
@@ -655,13 +547,7 @@ class PlaybackController(
         resolved.onSuccess { r ->
                 val gen = playbackGeneration
                 val item = buildMediaItem(track, r.url)
-                // Remember the tier & script so onPlayerError can failover to a backup script or
-                // re-cascade from one tier below if ExoPlayer rejects the stream.
-                lastAttemptedQuality = r.quality
-                currentScriptId = r.origin.scriptIdOrNull
-                // Successful resolve + setMediaItem → reset the network retry counter so the
-                // next track gets a fresh budget.
-                networkRetryCount = 0
+                activeStream = r
                 player.setMediaItem(item)
                 if (resumePositionMs > 0L) {
                     player.seekTo(resumePositionMs)
@@ -684,7 +570,7 @@ class PlaybackController(
                             // but the actual stream header is downgraded (e.g. < SQ), still look
                             // for a higher quality stream via secondary scripts / other platforms.
                             val measured = displayQuality(r.quality, spec) ?: r.quality
-                            val shouldUpgradeAfterProbe =
+                            val shouldUpgradeAfterProbe = !recovery.recovering &&
                                 (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
                                     Quality.rank(measured) > Quality.rank(targetQualityForUpgrade) &&
                                     qualityUpgradeJob?.isActive != true
@@ -711,13 +597,12 @@ class PlaybackController(
                     originLabel = if (isFromCache) "本地缓存" else r.origin.label,
                     quality = r.quality,
                 )
-                onTrackStarted?.invoke(track)
 
                 // If playback had to downgrade below preferred quality (including lower-tier cache,
                 // or < SQ where secondary scripts are automatically searched), keep playing
                 // immediately while silently searching for a higher-quality stream, preloading it,
                 // and switching seamlessly at the same position.
-                val canUpgrade = (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
+                val canUpgrade = !recovery.recovering && (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
                     Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)
                 if (canUpgrade) {
                     scheduleBackgroundQualityUpgrade(track, targetQualityForUpgrade, r, gen)
@@ -730,17 +615,14 @@ class PlaybackController(
             }.onFailure { e ->
                 // If backup scripts couldn't resolve this track, fall back to stepping down quality
                 // on the original script before giving up and skipping the track.
-                val prevQuality = lastAttemptedQuality
-                if (usedExcludedScripts && prevQuality != null && prevQuality != Quality.K128) {
-                    val below = nextLowerQuality(prevQuality)
-                    failedScriptIds.clear()
-                    currentScriptId = null
-                    networkRetryCount = 0
-                    _state.value = _state.value.copy(
-                        warning = "备用音源不可用，已降档至 ${below.displayName} 重试",
-                    )
-                    playAt(_state.value.index, qualityCap = below, resumePositionMs = resumePositionMs)
-                    return@onFailure
+                if (usedExcludedScripts) {
+                    recovery.lowerTier()?.let { next ->
+                        _state.value = _state.value.copy(
+                            warning = "备用音源不可用，已降档至 ${next.quality.displayName} 重试",
+                        )
+                        playAt(_state.value.index, next.quality, resumePositionMs)
+                        return@onFailure
+                    }
                 }
                 // Couldn't get a play URL for this track — auto-skip (or stop after too many).
                 failAndAdvance(e.message ?: "无法播放")
@@ -860,9 +742,7 @@ class PlaybackController(
             val wasPlaying = player.playWhenReady
             val localUri = android.net.Uri.fromFile(localFile).toString()
             val upgradeItem = buildMediaItem(track, localUri)
-            lastAttemptedQuality = upgrade.quality
-            currentScriptId = upgrade.origin.scriptIdOrNull
-            networkRetryCount = 0
+            activeStream = upgrade
             probingUrl = localUri
             probeJob?.cancel()
             _audioSpec.value = preloadResult.spec
@@ -881,14 +761,13 @@ class PlaybackController(
     /**
      * A track has definitively failed (couldn't resolve a URL, or an unrecoverable player error).
      * Auto-skip to the next track so the queue keeps going; only stop once
-     * [MAX_CONSECUTIVE_FAILURES] tracks fail back-to-back. The streak resets when any track
-     * reaches READY (see the player listener). Guarded so a user skipping mid-delay wins.
+     * [MAX_CONSECUTIVE_FAILURES] tracks fail back-to-back.
      */
     private fun failAndAdvance(reason: String) {
-        // Stop whatever is still loaded (e.g. a cascade retry's half-played attempt) so a failed
-        // track actually goes silent.
-        runCatching { player.stop() }
-        networkRetryCount = 0
+        activeStream = null
+        cancelBackgroundPlaybackJobs()
+        player.stop()
+        player.clearMediaItems()
         val s = _state.value
         val failedTrack = s.currentTrack
         val trackLabel = failedTrack?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { "「$it」" } ?: "当前歌曲"
@@ -920,12 +799,12 @@ class PlaybackController(
             error = null,
         )
         postNotice("$trackLabel 无法播放，已自动跳过，进入下一首", isError = false, durationMs = 3_500L)
-        val failedId = failedTrack?.id
+        val failedGeneration = playbackGeneration
         scope.launch {
             delay(400)
             // Only auto-advance if we're still parked on the track that failed (the user may
             // have manually picked another song during the delay).
-            if (_state.value.currentTrack?.id == failedId) next()
+            if (playbackGeneration == failedGeneration) next()
         }
     }
 
@@ -960,6 +839,7 @@ class PlaybackController(
         // no-op. Lazy-resolve the current track now so the play button actually starts the
         // song that the UI is already showing.
         val s = _state.value
+        if (s.resolving) return
         if (player.mediaItemCount == 0 && s.queue.isNotEmpty() && s.index in s.queue.indices) {
             playAt(s.index)
         } else {
@@ -973,18 +853,21 @@ class PlaybackController(
         val loader = onQueueEndLoader
         if (!s.shuffle && s.index + 1 >= s.queue.size && loader != null) {
             if (queueEndLoadJob?.isActive == true) return
+            resolveJob?.cancel()
+            cancelBackgroundPlaybackJobs()
             _state.value = _state.value.copy(
                 resolving = true,
                 warning = "正在获取下一批汽水电台歌曲…",
                 error = null,
             )
+            val generation = playbackGeneration
             queueEndLoadJob = scope.launch {
                 val fresh = runCatching { loader() }.getOrDefault(emptyList())
                 val cur = _state.value
-                // Guard: user switched to another queue while fetching.
-                if (onQueueEndLoader !== loader) return@launch
+                ensureActive()
+                if (playbackGeneration != generation || onQueueEndLoader !== loader) return@launch
                 val existingIds = cur.queue.asSequence().map { it.id }.toHashSet()
-                val appended = fresh.filter { it.id !in existingIds }.ifEmpty { fresh }
+                val appended = fresh.filter { existingIds.add(it.id) }
                 if (appended.isNotEmpty()) {
                     val startAt = cur.queue.size
                     _state.value = cur.copy(
@@ -994,7 +877,8 @@ class PlaybackController(
                     playAt(startAt)
                 } else {
                     _state.value = cur.copy(resolving = false, warning = "暂未获取到更多电台歌曲")
-                    if (cur.repeatMode != RepeatMode.OFF) playAt(0) else player.pause()
+                    if (cur.repeatMode != RepeatMode.OFF && cur.queue.size > 1) playAt(0)
+                    else player.pause()
                 }
             }
             return
@@ -1029,9 +913,8 @@ class PlaybackController(
     fun stop() {
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
-        queueEndLoadJob?.cancel()
-        queueEndLoadJob = null
         onQueueEndLoader = null
+        activeStream = null
         player.stop()
         player.clearMediaItems()
         _state.value = PlaybackState()
@@ -1044,6 +927,7 @@ class PlaybackController(
     fun playMvUrl(url: String) {
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
+        activeStream = null
         player.setMediaItem(MediaItem.fromUri(url))
         player.prepare()
         player.playWhenReady = true
@@ -1092,6 +976,9 @@ class PlaybackController(
     private fun startPositionTicker() {
         scope.launch {
             while (true) {
+                if (player.isPlaying && activeStream != null && player.currentPosition >= 5_000L) {
+                    consecutiveFailures = 0
+                }
                 if (player.isPlaying || _state.value.isMv) {
                     _state.value = _state.value.copy(
                         positionMs = player.currentPosition.coerceAtLeast(0),
@@ -1107,6 +994,7 @@ class PlaybackController(
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
         clearOldPreloadFiles()
+        scope.cancel()
         player.release()
     }
 

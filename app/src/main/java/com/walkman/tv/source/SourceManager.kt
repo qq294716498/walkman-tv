@@ -129,6 +129,8 @@ class SourceManager(
         track: Track,
         quality: Quality? = null,
         excludeScriptIds: Set<String> = emptySet(),
+        excludeDirectSources: Set<SourceID> = emptySet(),
+        excludeUrls: Set<String> = emptySet(),
     ): ResolvedTrack {
         val preferred = quality ?: Quality.MASTER
         val originalScripts = scriptsFor(track.source, "musicUrl")
@@ -142,8 +144,10 @@ class SourceManager(
             val probeTiers = compactProbeTiers(preferred, track.qualities.toSet(), scriptQs)
             for (tier in probeTiers) {
                 if ((ls.script.id to track.source) in timedOutScriptSources) break
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 runCatching { resolveViaScript(track, tier, ls) }
                     .onSuccess { url ->
+                        if (url in excludeUrls) return@onSuccess
                         val switchedScript = scriptIdx > 0 || excludeScriptIds.isNotEmpty()
                         val warn = when {
                             switchedScript && tier != preferred -> "已切换到音源「${ls.script.name}」（${tier.displayName}）"
@@ -164,8 +168,9 @@ class SourceManager(
 
         // 2. For Qishui radio/playlist tracks, try Qishui plaintext audio before burning cross-source
         //    LX script quota (many Qishui tracks play directly without hitting third-party APIs).
-        if (fallbackEnabled && track.source == SourceID.QS) {
-            runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.let { res ->
+        if (fallbackEnabled && track.source == SourceID.QS && track.source !in excludeDirectSources) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.takeUnless { it.url in excludeUrls }?.let { res ->
                 val actualQuality = res.quality ?: preferred
                 val warn = res.warning ?: if (Quality.rank(actualQuality) > Quality.rank(preferred)) {
                     "${preferred.displayName} 不可用，已先以 ${actualQuality.displayName} 播放，后台查找更高音质…"
@@ -177,6 +182,7 @@ class SourceManager(
         }
 
         // 3. Cross-platform fallback (at most 1 best match per platform, max 4)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val alternatives = runCatching { otherSourceFinder.findMatches(track) }
             .getOrDefault(emptyList())
             .take(4)
@@ -190,8 +196,10 @@ class SourceManager(
                 val probeTiers = compactProbeTiers(preferred, alt.qualities.toSet(), scriptQs)
                 for (tier in probeTiers) {
                     if ((altLs.script.id to alt.source) in timedOutScriptSources) break
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     runCatching { resolveViaScript(alt, tier, altLs) }
                         .onSuccess { url ->
+                            if (url in excludeUrls) return@onSuccess
                             val warn = buildString {
                                 append("已换到 ${alt.source.displayName} 播放")
                                 if (tier != preferred) append("（${tier.displayName}）")
@@ -210,14 +218,17 @@ class SourceManager(
 
         // 4. Built-in direct fallback (original non-QS + cross-platform)
         if (fallbackEnabled) {
-            if (track.source != SourceID.QS) {
-                runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.let { res ->
+            if (track.source != SourceID.QS && track.source !in excludeDirectSources) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                runCatching { builtIn.resolve(track, preferred) }.getOrNull()?.takeUnless { it.url in excludeUrls }?.let { res ->
                     val actualQuality = res.quality ?: preferred
                     return ResolvedTrack(res.url, ResolveOrigin.DirectFallback, actualQuality, res.warning)
                 }
             }
             for (alt in alternatives) {
-                runCatching { builtIn.resolve(alt, preferred) }.getOrNull()?.let { res ->
+                if (alt.source in excludeDirectSources) continue
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                runCatching { builtIn.resolve(alt, preferred) }.getOrNull()?.takeUnless { it.url in excludeUrls }?.let { res ->
                     val actualQuality = res.quality ?: preferred
                     return ResolvedTrack(
                         res.url,
