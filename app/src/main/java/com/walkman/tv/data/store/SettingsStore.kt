@@ -172,6 +172,8 @@ data class Settings(
     val forceSoftwareDecoding: Boolean = false,
     val showLyricTranslation: Boolean = true,
     val lyricSize: LyricSize = LyricSize.STANDARD,
+    /** Positive values show lyrics early, negative values show them late. */
+    val lyricOffsetMs: Int = 0,
     val lyricStyle: LyricStyle = LyricStyle.APPLE,
     val vinylColor: VinylColor = VinylColor.BLACK,
     /** Home left NowPlaying panel cover style: false = rounded rectangle cover (default), true = spinning vinyl disc. */
