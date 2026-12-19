@@ -361,11 +361,13 @@ internal fun buildQqTrack(d: JSONObject?): Track? {
     albumMid?.let { extras["albumMid"] = it }
     file.optString("media_mid").ifEmpty { null }?.let { extras["strMediaMid"] = it }
     d.opt("id")?.toString()?.let { extras["songId"] = it }
-    // QQ MV: optional `mv.vid` (search shape) or `mv` as a direct string (toplist shape).
-    d.optJSONObject("mv")?.optString("vid")?.ifEmpty { null }?.let { extras["mvId"] = it }
-    if (!extras.containsKey("mvId")) {
-        d.optString("mv").ifEmpty { null }?.let { extras["mvId"] = it }
+    // A QQ playlist can return an MV object with an empty vid. Only use actual string IDs.
+    val mvId = when (val mv = d.opt("mv")) {
+        is JSONObject -> mv.opt("vid") as? String
+        is String -> mv
+        else -> null
     }
+    mvId?.trim()?.takeIf { it.isNotEmpty() && it != "0" }?.let { extras["mvId"] = it }
     return Track(
         id = Track.makeID(SourceID.TX, mid),
         name = d.optString("name").ifEmpty { d.optString("title", "未知") },

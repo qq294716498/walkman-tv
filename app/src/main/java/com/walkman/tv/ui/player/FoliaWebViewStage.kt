@@ -64,6 +64,7 @@ private const val FOLIA_ENTRY_URL = "https://$FOLIA_ORIGIN_HOST${FOLIA_ASSET_PRE
 fun FoliaWebViewStage(
     track: Track,
     lyrics: List<LyricLine>,
+    lyricOffsetMs: Int,
     template: FoliaTemplate,
     background: FoliaBackground,
     beatReactive: Boolean,
@@ -90,13 +91,11 @@ fun FoliaWebViewStage(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var pageReady by remember { mutableStateOf(false) }
     var jsReady by remember { mutableStateOf(false) }
-    var lastLyricsIdentity by remember { mutableStateOf(0) }
+    var lastLyrics by remember { mutableStateOf<Triple<String, List<LyricLine>, Int>?>(null) }
     var stageError by remember { mutableStateOf<String?>(null) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
-    val lyricsIdentity = remember(track.id, lyrics) {
-        31 * track.id.hashCode() + lyrics.hashCode()
-    }
+    val lyricsKey = remember(track.id, lyrics, lyricOffsetMs) { Triple(track.id, lyrics, lyricOffsetMs) }
 
     LaunchedEffect(
         pageReady,
@@ -106,7 +105,7 @@ fun FoliaWebViewStage(
         track.name,
         track.singer,
         track.picURL,
-        lyricsIdentity,
+        lyricsKey,
         template,
         background,
         beatReactive,
@@ -127,10 +126,11 @@ fun FoliaWebViewStage(
     ) {
         val wv = webViewRef ?: return@LaunchedEffect
         if (!pageReady && !jsReady) return@LaunchedEffect
-        val includeLyrics = lastLyricsIdentity != lyricsIdentity
+        val includeLyrics = lastLyrics != lyricsKey
         val stateJson = buildStateJson(
             track = track,
             lyrics = lyrics,
+            lyricOffsetMs = lyricOffsetMs,
             includeLyrics = includeLyrics,
             template = template,
             background = background,
@@ -150,7 +150,7 @@ fun FoliaWebViewStage(
             orb1 = if (orbPrimary.alpha > 0.05f) orbPrimary else Color(0xFF1E3A8A),
             orb2 = if (orbSecondary.alpha > 0.05f) orbSecondary else Color(0xFF312E81),
         )
-        if (includeLyrics) lastLyricsIdentity = lyricsIdentity
+        if (includeLyrics) lastLyrics = lyricsKey
         val safeJson = stateJson
             .replace("\u2028", "\\u2028")
             .replace("\u2029", "\\u2029")
@@ -158,7 +158,7 @@ fun FoliaWebViewStage(
             "if(window.__foliaState){window.__foliaState($safeJson);}else{window.__foliaPendingState=$safeJson;}",
             null,
         )
-        val pos = controller.player.currentPosition.coerceAtLeast(0L)
+        val pos = controller.livePositionMs
         wv.evaluateJavascript(
             "if(window.__foliaTick){window.__foliaTick($pos, $isPlaying, 0, true);}",
             null,
@@ -174,7 +174,7 @@ fun FoliaWebViewStage(
         var lastSentPos = -1L
         var first = true
         while (true) {
-            val pos = controller.player.currentPosition.coerceAtLeast(0L)
+            val pos = controller.livePositionMs
             val level = if (beatReactive && isPlaying) controller.audioLevel.value.coerceIn(0f, 1f) else 0f
             if (first || isPlaying || pos != lastSentPos) {
                 val snap = first || !isPlaying
@@ -434,6 +434,7 @@ private fun Color.toHexRgb(): String {
 private fun buildStateJson(
     track: Track,
     lyrics: List<LyricLine>,
+    lyricOffsetMs: Int,
     includeLyrics: Boolean = true,
     template: FoliaTemplate,
     background: FoliaBackground,
@@ -484,7 +485,9 @@ private fun buildStateJson(
         for (line in lyrics) {
             if (line.text.isBlank()) continue
             val item = JSONObject()
-            item.put("t", line.time.coerceAtLeast(0.0))
+            // Shift lyric cues on Folia's timeline while keeping its playback and visual clocks intact.
+            val time = if (line.time < 0.0) 0.0 else (line.time - lyricOffsetMs / 1000.0).coerceAtLeast(0.0)
+            item.put("t", time)
             item.put("text", line.text)
             item.put("trans", line.translation ?: "")
             arr.put(item)

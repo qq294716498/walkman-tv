@@ -93,6 +93,7 @@ import com.walkman.tv.ui.appContainer
 import com.walkman.tv.ui.components.Artwork
 import com.walkman.tv.ui.components.TvFocusable
 import com.walkman.tv.ui.components.TvPill
+import com.walkman.tv.ui.components.rememberActiveLyricIndex
 import com.walkman.tv.ui.theme.AppColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -319,6 +320,7 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
       FoliaWebViewStage(
         track = track,
         lyrics = lyrics,
+        lyricOffsetMs = settings.lyricOffsetMs,
         template = effectiveFoliaTemplate,
         background = effectiveFoliaBackground,
         beatReactive = settings.foliaBeatReactive,
@@ -508,8 +510,9 @@ fun PlayerScreen(onClose: () -> Unit, modifier: Modifier = Modifier) {
               )
             }
             Spacer(Modifier.height(18.dp))
-            LiveLyricPane(
+            LyricPane(
               lyrics = lyrics,
+              offsetMs = settings.lyricOffsetMs,
               lyricSize = lyricSize,
               lyricStyle = effectiveLyricStyle,
               isPlaying = state.isPlaying,
@@ -1180,34 +1183,6 @@ private fun LiveProgressBar(
   )
 }
 
-@Composable
-private fun LiveLyricPane(
-  lyrics: List<com.walkman.tv.playback.LyricLine>,
-  lyricSize: com.walkman.tv.data.store.LyricSize,
-  lyricStyle: com.walkman.tv.data.store.LyricStyle,
-  isPlaying: Boolean,
-  showTranslation: Boolean,
-  accentColor: Color = AppColors.AccentGreen,
-  brightColor: Color = AppColors.LyricActive,
-  modifier: Modifier = Modifier,
-) {
-  val controller = appContainer.playbackController
-  val positionMs by remember {
-    controller.state.map { it.positionMs }.distinctUntilChanged()
-  }.collectAsState(initial = controller.state.value.positionMs)
-  LyricPane(
-    lyrics = lyrics,
-    positionMs = positionMs,
-    lyricSize = lyricSize,
-    lyricStyle = lyricStyle,
-    isPlaying = isPlaying,
-    showTranslation = showTranslation,
-    accentColor = accentColor,
-    brightColor = brightColor,
-    modifier = modifier,
-  )
-}
-
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun ProgressBar(
@@ -1392,7 +1367,7 @@ private fun ProgressBar(
 @Composable
 private fun LyricPane(
   lyrics: List<com.walkman.tv.playback.LyricLine>,
-  positionMs: Long,
+  offsetMs: Int,
   lyricSize: com.walkman.tv.data.store.LyricSize,
   lyricStyle: com.walkman.tv.data.store.LyricStyle,
   isPlaying: Boolean,
@@ -1408,7 +1383,7 @@ private fun LyricPane(
   if (lyricStyle != com.walkman.tv.data.store.LyricStyle.CLASSIC) {
     AppleLyricPane(
       lyrics = lyrics,
-      fallbackPositionMs = positionMs,
+      offsetMs = offsetMs,
       lyricSize = lyricSize,
       lyricStyle = lyricStyle,
       isPlaying = isPlaying,
@@ -1419,7 +1394,7 @@ private fun LyricPane(
     )
     return
   }
-  val active = LyricParser.activeIndex(positionMs / 1000.0, lyrics)
+  val active = rememberActiveLyricIndex(appContainer.playbackController, lyrics, offsetMs)
   val listState = rememberLazyListState()
   LaunchedEffect(active) {
     if (active >= 0) runCatching { listState.animateScrollToItem(active, scrollOffset = -160) }
@@ -1473,7 +1448,7 @@ private fun LyricPane(
 @Composable
 private fun AppleLyricPane(
   lyrics: List<com.walkman.tv.playback.LyricLine>,
-  fallbackPositionMs: Long,
+  offsetMs: Int,
   lyricSize: com.walkman.tv.data.store.LyricSize,
   lyricStyle: com.walkman.tv.data.store.LyricStyle,
   isPlaying: Boolean,
@@ -1483,28 +1458,20 @@ private fun AppleLyricPane(
   modifier: Modifier = Modifier,
 ) {
   val controller = appContainer.playbackController
-  val livePositionMs = remember { androidx.compose.runtime.mutableLongStateOf(fallbackPositionMs) }
-  // Sync on manual seek while paused (without resetting every 1s tick while playing).
-  LaunchedEffect(fallbackPositionMs, isPlaying) {
-    if (!isPlaying || abs(fallbackPositionMs - livePositionMs.longValue) > 1500L) {
-      livePositionMs.longValue = fallbackPositionMs
-    }
+  fun displayPositionMs() = LyricParser.displayPositionMs(controller.livePositionMs, offsetMs)
+  val lyricPosition = remember(controller, lyrics, offsetMs) {
+    androidx.compose.runtime.mutableLongStateOf(displayPositionMs())
   }
-  LaunchedEffect(isPlaying, lyrics) {
-    if (!isPlaying) {
-      livePositionMs.longValue = controller.player.currentPosition.coerceAtLeast(0L)
-      return@LaunchedEffect
-    }
+  LaunchedEffect(controller, isPlaying, lyrics, offsetMs) {
     while (true) {
-      withFrameNanos {
-        livePositionMs.longValue = controller.player.currentPosition.coerceAtLeast(0L)
-      }
+      lyricPosition.longValue = displayPositionMs()
+      if (isPlaying) withFrameNanos { } else delay(100L)
     }
   }
 
-  val active by remember(lyrics) {
+  val active by remember(lyrics, lyricPosition) {
     androidx.compose.runtime.derivedStateOf {
-      LyricParser.activeIndex(livePositionMs.longValue / 1000.0, lyrics)
+      LyricParser.activeIndex(lyricPosition.longValue / 1000.0, lyrics)
     }
   }
   val listState = rememberLazyListState()
@@ -1561,7 +1528,7 @@ private fun AppleLyricPane(
         index = i,
         activeIndex = active,
         lineDurationSec = lineDuration,
-        positionProvider = { livePositionMs.longValue },
+        positionProvider = { lyricPosition.longValue },
         isPlaying = isPlaying,
         lyricSize = lyricSize,
         showTranslation = showTranslation,

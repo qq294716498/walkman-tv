@@ -56,13 +56,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Icon
 import androidx.tv.material3.Text
-import com.walkman.tv.playback.LyricParser
 import com.walkman.tv.data.model.SourceID
 import com.walkman.tv.ui.NavSection
 import com.walkman.tv.ui.appContainer
 import com.walkman.tv.ui.components.Artwork
 import com.walkman.tv.ui.components.TvFocusable
 import com.walkman.tv.ui.components.TvPill
+import com.walkman.tv.ui.components.rememberActiveLyricIndex
 import com.walkman.tv.ui.theme.AppColors
 
 @Composable
@@ -187,6 +187,7 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
       Spacer(Modifier.height(6.dp))
       NowPlayingLyricsBlock(
         resolving = staticBits.resolving,
+        offsetMs = settings.lyricOffsetMs,
         modifier = Modifier.width(contentWidth).height(86.dp),
       )
     } else {
@@ -219,12 +220,9 @@ private fun NowPlayingPanel(onOpenPlayer: () -> Unit, modifier: Modifier = Modif
 }
 
 @Composable
-private fun NowPlayingLyricsBlock(resolving: Boolean, modifier: Modifier = Modifier) {
+private fun NowPlayingLyricsBlock(resolving: Boolean, offsetMs: Int, modifier: Modifier = Modifier) {
   val controller = appContainer.playbackController
   val lyrics by controller.lyrics.collectAsState()
-  val positionMs by androidx.compose.runtime.remember {
-    controller.state.map { it.positionMs }.distinctUntilChanged()
-  }.collectAsState(initial = controller.state.value.positionMs)
 
   Box(modifier = modifier, contentAlignment = Alignment.Center) {
     if (lyrics.isEmpty()) {
@@ -236,7 +234,7 @@ private fun NowPlayingLyricsBlock(resolving: Boolean, modifier: Modifier = Modif
       )
       return@Box
     }
-    val active = LyricParser.activeIndex(positionMs / 1000.0, lyrics)
+    val active = rememberActiveLyricIndex(controller, lyrics, offsetMs)
     val startIdx = when {
       active <= 0 -> 0
       active >= lyrics.size - 2 -> (lyrics.size - 4).coerceAtLeast(0)
@@ -249,7 +247,7 @@ private fun NowPlayingLyricsBlock(resolving: Boolean, modifier: Modifier = Modif
       verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
     ) {
       for (i in startIdx until endExclusive) {
-        val isCurrent = i == active || (active < 0 && i == 0)
+        val isCurrent = i == active
         Text(
           text = lyrics[i].text,
           color = when {

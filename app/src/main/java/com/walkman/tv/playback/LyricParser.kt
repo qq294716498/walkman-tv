@@ -53,6 +53,10 @@ object LyricParser {
         return out.sortedBy { it.time }
     }
 
+    /** Preserve the -1s marker for untimed lyrics when delaying the first timed line. */
+    fun displayPositionMs(positionMs: Long, offsetMs: Int): Long =
+        (positionMs + offsetMs).coerceAtLeast(-1000L)
+
     /** Index of the active line at [time] (binary search), or -1 if none yet. */
     fun activeIndex(time: Double, lines: List<LyricLine>): Int {
         if (lines.isEmpty()) return -1

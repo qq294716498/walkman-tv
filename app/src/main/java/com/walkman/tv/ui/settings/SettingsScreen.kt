@@ -258,6 +258,22 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
             }
         }
 
+        Section("歌词显示时机") {
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                lyricOffsets.forEach { (offsetMs, label) ->
+                    TvPill(
+                        onClick = { scope.launch { appContainer.settingsStore.update { it.copy(lyricOffsetMs = offsetMs) } } },
+                        selected = settings.lyricOffsetMs == offsetMs,
+                    ) {
+                        Text(label, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
         Section("歌词样式") {
             androidx.compose.foundation.layout.FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -805,6 +821,18 @@ fun SettingsScreen(modifier: Modifier = Modifier) {
         )
     }
 }
+
+private val lyricOffsets = listOf(
+    3000 to "提前 3 秒",
+    2000 to "提前 2 秒",
+    1000 to "提前 1 秒",
+    500 to "提前 0.5 秒",
+    0 to "同步",
+    -500 to "延后 0.5 秒",
+    -1000 to "延后 1 秒",
+    -2000 to "延后 2 秒",
+    -3000 to "延后 3 秒",
+)
 
 /** Whether we can write to arbitrary folders with java.io.File right now. */
 private fun hasStorageWriteAccess(ctx: android.content.Context): Boolean =

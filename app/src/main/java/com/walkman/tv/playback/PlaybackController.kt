@@ -2,7 +2,6 @@ package com.walkman.tv.playback
 
 import android.content.Context
 import android.content.Intent
-import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -239,7 +238,6 @@ class PlaybackController(
             return player
         }
     }
-    private var serviceStarted = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     data class PlaybackNotice(val id: Long, val message: String, val isError: Boolean = false)
@@ -337,6 +335,7 @@ class PlaybackController(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.value = _state.value.copy(isPlaying = isPlaying)
                 if (isPlaying) {
+                    ensureService()
                     stallWatchdogJob?.cancel()
                     if (!_state.value.isMv && activeStream != null && !historyRecorded) {
                         historyRecorded = true
@@ -385,6 +384,7 @@ class PlaybackController(
 
     private var onQueueEndLoader: (suspend () -> List<Track>)? = null
     private var queueEndLoadJob: Job? = null
+    internal val canLoadMoreTracks: Boolean get() = onQueueEndLoader != null
 
     fun setQueue(
         tracks: List<Track>,
@@ -585,11 +585,6 @@ class PlaybackController(
                         }
                     }
                 }
-                // NOTE: MediaSessionService startup is currently disabled — Android 12+ kills
-                // the process via ForegroundServiceDidNotStartInTimeException if the service
-                // doesn't post a media notification within 5s, which races with our URL-resolve
-                // path. Re-enable once a proper MediaNotification.Provider is in place.
-                // ensureService()
                 player.playWhenReady = true
                 _state.value = _state.value.copy(
                     resolving = false,
@@ -958,14 +953,22 @@ class PlaybackController(
         }
     }
 
-    /** Start the MediaSessionService once, so background audio + remote controls work. */
+    /** Check on each playback start so resuming can restore a service Android stopped. */
     private fun ensureService() {
-        if (serviceStarted) return
-        serviceStarted = true
+        if (PlaybackService.running) return
         runCatching {
-            ContextCompat.startForegroundService(appContext, Intent(appContext, PlaybackService::class.java))
+            // Media3 promotes itself when it posts the media notification. A foreground
+            // service start would arm Android's watchdog before that notification is ready.
+            appContext.startService(Intent(appContext, PlaybackService::class.java))
+        }.onFailure {
+            android.util.Log.w("PlaybackController", "Could not start media session service", it)
         }
     }
+
+    /** Main-thread playback position for lyrics. In idle, ExoPlayer may still point at the old track. */
+    val livePositionMs: Long
+        get() = if (player.playbackState == Player.STATE_IDLE) _state.value.positionMs
+        else player.currentPosition.coerceAtLeast(0L)
 
     private fun randomOther(current: Int, size: Int): Int {
         var i = current
