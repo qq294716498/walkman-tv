@@ -266,6 +266,9 @@ private class KugouBoard(private val http: CatalogHttp) : BoardService {
         if (qs.isEmpty()) qs.add(Quality.K128)
         val extras = mutableMapOf("hash" to hash)
         albumId?.let { extras["albumId"] = it }
+        d.opt("album_audio_id")?.toString()?.takeIf { it.isNotEmpty() && it != "0" }?.let {
+            extras["albumAudioId"] = it
+        }
         // Kugou MV: rank API returns `mvhash` (lower-case) as the MV identifier when present.
         d.optString("mvhash").ifEmpty { null }?.let { extras["mvId"] = it }
         val pic = authors?.optJSONObject(0)?.optString("sizable_avatar")?.ifEmpty { null }?.replace("{size}", "150")

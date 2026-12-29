@@ -255,18 +255,18 @@ class SourceManager(
      * omitted them — many platform search/playlist APIs only advertise 128k/320k even when the
      * custom script can resolve Master / Hi-Res / FLAC.
      */
+    private fun scriptSupports(q: Quality, scriptQs: Set<Quality>): Boolean =
+        q == Quality.K128 || scriptQs.isEmpty() || q in scriptQs
+
     private fun compactProbeTiers(
         preferred: Quality,
         @Suppress("UNUSED_PARAMETER") trackQs: Set<Quality>,
         scriptQs: Set<Quality>,
     ): List<Quality> {
-        fun scriptSupports(q: Quality): Boolean =
-            q == Quality.K128 || scriptQs.isEmpty() || q in scriptQs
-
         val startRank = Quality.rank(preferred)
         val out = ArrayList<Quality>(Quality.orderedHighToLow.size)
         for (q in Quality.orderedHighToLow) {
-            if (Quality.rank(q) >= startRank && scriptSupports(q)) {
+            if (Quality.rank(q) >= startRank && scriptSupports(q, scriptQs)) {
                 out.add(q)
             }
         }
@@ -274,16 +274,40 @@ class SourceManager(
         return out
     }
 
+    /** A candidate upgrade whose stream URL has passed playability/header verification. */
+    data class VerifiedUpgrade(
+        val track: ResolvedTrack,
+        val effectiveQuality: Quality = track.quality,
+        val spec: com.walkman.tv.playback.AudioSpec? = null,
+    )
+
+    internal data class UpgradeScriptEndpoint(
+        val id: String,
+        val name: String,
+        val qualities: Set<Quality>,
+        val resolveUrl: suspend (Track, Quality) -> String,
+    )
+
     /**
-     * Background quality upgrade lookup: called after playback has already started at a downgraded
+     * Background quality upgrade lookup: called after playback has already started at a lower
      * [currentQuality] (< [preferred]).
      *
-     * When [currentQuality] is below SQ (`FLAC`, i.e. 128k/320k), automatically tries secondary
-     * audio source scripts (2nd, 3rd, …) directly on [track.source] first, and prioritizes
-     * secondary scripts ahead of [currentScriptId] when searching other platforms for a track with
-     * the **same title** (and compatible duration so seeking to the current position stays aligned).
-     * Resolves the **highest playable** quality tier strictly above [currentQuality]
-     * (short-circuiting only once [preferred] itself is reached).
+     * Probing order (strictly highest tier → lowest tier strictly above [currentQuality]):
+     * 1. **Same platform ([track.source]) first**:
+     *    - When Qishui (`qs`) fast-started at `FLAC24` ([startedFastOnQishui] = true), probes all
+     *      `qs` scripts from [preferred] (`MASTER` → `ATMOS_PLUS` → `ATMOS` → `HIRES`) down to
+     *      strictly above `FLAC24` (or `currentQuality` on secondary scripts) before touching any
+     *      other platform. If Qishui itself yields a verified stream strictly better than `FLAC24`,
+     *      returns immediately without searching other platforms.
+     *    - Otherwise, when below SQ (`< FLAC`) or playing without a script (cache/direct), probes
+     *      secondary scripts on [track.source] first.
+     * 2. **Other platforms ([OtherSourceFinder])**:
+     *    - Only reached when Phase 1 did not already satisfy the upgrade. Walks tiers strictly
+     *      highest → lowest across compatible cross-platform matches, short-circuiting as soon as
+     *      a verified stream at the current tier is found.
+     *
+     * Each returned URL is checked via [verifyCandidate] so dead links or fake-downgraded streams
+     * are rejected cleanly without stopping the search for lower tiers / other platforms.
      */
     suspend fun findHigherQualityUpgrade(
         track: Track,
@@ -291,59 +315,131 @@ class SourceManager(
         currentQuality: Quality,
         excludeSource: SourceID? = null,
         currentScriptId: String? = null,
-    ): ResolvedTrack? {
+        startedFastOnQishui: Boolean = false,
+        excludeUrls: Set<String> = emptySet(),
+        verifyCandidate: suspend (ResolvedTrack) -> VerifiedUpgrade? = { VerifiedUpgrade(it, it.quality) },
+    ): VerifiedUpgrade? = findHigherQualityUpgradeInternal(
+        track = track,
+        preferred = preferred,
+        currentQuality = currentQuality,
+        excludeSource = excludeSource,
+        currentScriptId = currentScriptId,
+        startedFastOnQishui = startedFastOnQishui,
+        excludeUrls = excludeUrls,
+        endpointsForSource = { src ->
+            scriptsFor(src, "musicUrl").map { ls ->
+                UpgradeScriptEndpoint(
+                    id = ls.script.id,
+                    name = ls.script.name,
+                    qualities = ls.capabilities.sources[src]?.qualities?.toSet() ?: emptySet(),
+                    resolveUrl = { target, tier -> resolveViaScript(target, tier, ls) },
+                )
+            }
+        },
+        findOtherMatches = { target ->
+            runCatching { otherSourceFinder.findMatches(target) }.getOrDefault(emptyList())
+        },
+        verifyCandidate = verifyCandidate,
+    )
+
+    internal suspend fun findHigherQualityUpgradeInternal(
+        track: Track,
+        preferred: Quality,
+        currentQuality: Quality,
+        excludeSource: SourceID? = null,
+        currentScriptId: String? = null,
+        startedFastOnQishui: Boolean = false,
+        excludeUrls: Set<String> = emptySet(),
+        endpointsForSource: (SourceID) -> List<UpgradeScriptEndpoint>,
+        findOtherMatches: suspend (Track) -> List<Track>,
+        verifyCandidate: suspend (ResolvedTrack) -> VerifiedUpgrade? = { VerifiedUpgrade(it, it.quality) },
+    ): VerifiedUpgrade? {
         val currentRank = Quality.rank(currentQuality)
         val preferredRank = Quality.rank(preferred)
         if (currentRank <= preferredRank) return null
 
+        val allHigherTiers = com.walkman.tv.playback.PlaybackUpgradePolicy.higherTiers(preferred, currentQuality)
+        if (allHigherTiers.isEmpty()) return null
+
         val belowSq = isBelowSq(currentQuality)
         val timedOutScriptSources = HashSet<Pair<String, SourceID>>()
-        var best: ResolvedTrack? = null
+        val triedUrls = HashSet<String>(excludeUrls)
+        var best: VerifiedUpgrade? = null
         var bestRank = currentRank
 
-        // Phase 1: When current quality is below SQ (< FLAC), try secondary audio sources on the
-        // original platform first (exact track match, zero cross-platform search overhead).
-        if (belowSq) {
-            val secondaryOriginalScripts = scriptsFor(track.source, "musicUrl")
-                .filter { it.script.id != currentScriptId }
-            for (ls in secondaryOriginalScripts) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if ((ls.script.id to track.source) in timedOutScriptSources) continue
-                val scriptQs = ls.capabilities.sources[track.source]?.qualities?.toSet() ?: emptySet()
-                val higherTiers = compactProbeTiers(preferred, track.qualities.toSet(), scriptQs)
-                    .filter { Quality.rank(it) < bestRank }
-                for (tier in higherTiers) {
+        fun logDebug(msg: String) {
+            runCatching { Log.d(TAG, msg) }
+        }
+
+        suspend fun verifySafely(candidate: ResolvedTrack): VerifiedUpgrade? = try {
+            verifyCandidate(candidate)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logDebug("upgrade verify failed for ${candidate.origin.label}@${candidate.quality.key}: ${e.message}")
+            null
+        }
+
+        // Phase 1: Original platform scripts, strictly highest tier → lowest tier above currentQuality.
+        val originalEndpoints = endpointsForSource(track.source)
+        if (originalEndpoints.isNotEmpty()) {
+            val allowedByScript = originalEndpoints.associate { ep ->
+                val policyTiers = com.walkman.tv.playback.PlaybackUpgradePolicy.samePlatformUpgradeTiers(
+                    source = track.source,
+                    preferred = preferred,
+                    currentQuality = currentQuality,
+                    startedFastOnQishui = startedFastOnQishui,
+                    currentScriptId = currentScriptId,
+                    candidateScriptId = ep.id,
+                ).filter { scriptSupports(it, ep.qualities) }
+                ep.id to policyTiers.toSet()
+            }
+
+            for (tier in allHigherTiers) {
+                val tierRank = Quality.rank(tier)
+                if (tierRank >= bestRank) break
+                for (ep in originalEndpoints) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if ((ls.script.id to track.source) in timedOutScriptSources) break
-                    val res = runCatching { resolveViaScript(track, tier, ls) }
+                    if ((ep.id to track.source) in timedOutScriptSources) continue
+                    if (tier !in allowedByScript[ep.id].orEmpty()) continue
+
+                    val res = runCatching { ep.resolveUrl(track, tier) }
                     res.onSuccess { url ->
-                        val tierRank = Quality.rank(tier)
-                        if (tierRank < bestRank) {
-                            bestRank = tierRank
-                            best = ResolvedTrack(
-                                url = url,
-                                origin = ResolveOrigin.Script(ls.script.name, ls.script.id),
-                                quality = tier,
-                                warning = null,
-                            )
-                            if (bestRank <= preferredRank) return best
+                        if (!triedUrls.add(url)) return@onSuccess
+                        val candidate = ResolvedTrack(
+                            url = url,
+                            origin = ResolveOrigin.Script(ep.name, ep.id),
+                            quality = tier,
+                            warning = null,
+                        )
+                        val verified = verifySafely(candidate) ?: return@onSuccess
+                        val verifiedRank = Quality.rank(verified.effectiveQuality)
+                        if (verifiedRank < bestRank) {
+                            bestRank = verifiedRank
+                            best = verified
                         }
                     }.onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
-                        Log.d(TAG, "secondary-script upgrade ${track.source.key} '${ls.script.name}' @${tier.key} failed: ${it.message}")
+                        logDebug("same-platform upgrade ${track.source.key} '${ep.name}' @${tier.key} failed: ${it.message}")
                         if (it is JsScriptRuntime.ScriptTimeoutException) {
-                            timedOutScriptSources.add(ls.script.id to track.source)
+                            timedOutScriptSources.add(ep.id to track.source)
                         }
                     }
-                    if (res.isSuccess) break
+                    if (bestRank <= tierRank) break
                 }
+            }
+
+            if (best != null) {
+                val qishuiAboveDefault = track.source == SourceID.QS &&
+                    startedFastOnQishui &&
+                    bestRank < Quality.rank(com.walkman.tv.playback.PlaybackUpgradePolicy.QISHUI_DEFAULT_START_QUALITY)
+                if (bestRank <= preferredRank || qishuiAboveDefault) return best
             }
         }
 
-        // Phase 2: Cross-platform search (prioritizing secondary scripts when below SQ).
+        // Phase 2: Cross-platform search, strictly highest tier → lowest tier above bestRank.
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
-        val alternatives = runCatching { otherSourceFinder.findMatches(track) }
-            .getOrDefault(emptyList())
+        val alternatives = findOtherMatches(track)
             .filter { cand ->
                 cand.source != track.source &&
                     cand.source != excludeSource &&
@@ -353,47 +449,50 @@ class SourceManager(
 
         if (alternatives.isEmpty()) return best
 
-        for (alt in alternatives) {
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val allAltScripts = scriptsFor(alt.source, "musicUrl")
-            val altScripts = if (belowSq && currentScriptId != null) {
-                prioritizeSecondaryScripts(allAltScripts, currentScriptId)
+        val scriptsByAlt = alternatives.associate { alt ->
+            val allAltScripts = endpointsForSource(alt.source)
+            val ordered = if (belowSq && currentScriptId != null) {
+                prioritizeSecondary(allAltScripts, currentScriptId) { it.id }
             } else {
                 allAltScripts
             }
-            for (altLs in altScripts) {
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                if ((altLs.script.id to alt.source) in timedOutScriptSources) continue
-                val scriptQs = altLs.capabilities.sources[alt.source]?.qualities?.toSet() ?: emptySet()
-                // Only probe tiers strictly better than the best candidate we already found.
-                val higherTiers = compactProbeTiers(preferred, alt.qualities.toSet(), scriptQs)
-                    .filter { Quality.rank(it) < bestRank }
-                for (tier in higherTiers) {
+            alt.id to ordered
+        }
+
+        for (tier in allHigherTiers) {
+            val tierRank = Quality.rank(tier)
+            if (tierRank >= bestRank) break
+            for (alt in alternatives) {
+                if (tierRank >= bestRank) break
+                val altScripts = scriptsByAlt[alt.id].orEmpty()
+                for (ep in altScripts) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if ((altLs.script.id to alt.source) in timedOutScriptSources) break
-                    val res = runCatching { resolveViaScript(alt, tier, altLs) }
+                    if ((ep.id to alt.source) in timedOutScriptSources) continue
+                    if (!scriptSupports(tier, ep.qualities)) continue
+
+                    val res = runCatching { ep.resolveUrl(alt, tier) }
                     res.onSuccess { url ->
-                        val tierRank = Quality.rank(tier)
-                        if (tierRank < bestRank) {
-                            bestRank = tierRank
-                            best = ResolvedTrack(
-                                url = url,
-                                origin = ResolveOrigin.OtherSource(alt.source, altLs.script.id),
-                                quality = tier,
-                                warning = null,
-                            )
-                            // Already reached the user's top preferred tier — no need to probe further.
-                            if (bestRank <= preferredRank) return best
+                        if (!triedUrls.add(url)) return@onSuccess
+                        val candidate = ResolvedTrack(
+                            url = url,
+                            origin = ResolveOrigin.OtherSource(alt.source, ep.id),
+                            quality = tier,
+                            warning = null,
+                        )
+                        val verified = verifySafely(candidate) ?: return@onSuccess
+                        val verifiedRank = Quality.rank(verified.effectiveQuality)
+                        if (verifiedRank < bestRank) {
+                            bestRank = verifiedRank
+                            best = verified
                         }
                     }.onFailure {
                         if (it is kotlinx.coroutines.CancellationException) throw it
-                        Log.d(TAG, "upgrade ${alt.source.key} '${altLs.script.name}' @${tier.key} failed: ${it.message}")
+                        logDebug("upgrade ${alt.source.key} '${ep.name}' @${tier.key} failed: ${it.message}")
                         if (it is JsScriptRuntime.ScriptTimeoutException) {
-                            timedOutScriptSources.add(altLs.script.id to alt.source)
+                            timedOutScriptSources.add(ep.id to alt.source)
                         }
                     }
-                    // This script already returned its highest available tier for this alt.
-                    if (res.isSuccess) break
+                    if (bestRank <= tierRank) return best
                 }
             }
         }
@@ -499,11 +598,6 @@ class SourceManager(
             if (currentScriptId == null || items.size <= 1) return items
             return items.filter { idOf(it) != currentScriptId } + items.filter { idOf(it) == currentScriptId }
         }
-
-        private fun prioritizeSecondaryScripts(
-            scripts: List<LoadedScript>,
-            currentScriptId: String,
-        ): List<LoadedScript> = prioritizeSecondary(scripts, currentScriptId) { it.script.id }
 
         /**
          * Pick the starting playback tier for a track.

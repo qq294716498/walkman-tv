@@ -1,5 +1,6 @@
 package com.walkman.tv.source.catalog
 
+import com.walkman.tv.cloud.NeteaseWeApi
 import com.walkman.tv.data.model.Quality
 import com.walkman.tv.data.model.SourceID
 import com.walkman.tv.data.model.Track
@@ -7,8 +8,12 @@ import com.walkman.tv.source.MusicSearcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
 
 interface SongCatalog {
     val source: SourceID
@@ -187,8 +192,8 @@ private class KugouSearch(private val http: CatalogHttp) : SongCatalog {
     override val source = SourceID.KG
 
     override suspend fun search(keyword: String, page: Int): List<Track> {
-        val url = "https://songsearch.kugou.com/song_search_v2?keyword=${urlEncode(keyword)}&page=$page" +
-            "&pagesize=30&userid=0&clientver=&platform=WebFilter&filter=2&iscorrection=1&privilege_filter=0&area_code=1"
+        val url = "https://songsearch.kugou.com/song_search_v2?platform=AndroidFilter&iscorrection=1" +
+            "&keyword=${urlEncode(keyword)}&hifiquality=0&pagesize=30&PrivilegeFilter=0&page=$page"
         val json = JSONObject(http.getText(url))
         val items = json.optJSONObject("data")?.optJSONArray("lists") ?: return emptyList()
         val seen = HashSet<String>()
@@ -224,6 +229,9 @@ private class KugouSearch(private val http: CatalogHttp) : SongCatalog {
         val albumId = d.opt("AlbumID")?.toString()?.ifEmpty { null }
         val extras = mutableMapOf("hash" to hash)
         albumId?.let { extras["albumId"] = it }
+        val albumAudioId = d.opt("MixSongID")?.toString()?.takeIf { it.isNotEmpty() && it != "0" }
+            ?: d.opt("album_audio_id")?.toString()?.takeIf { it.isNotEmpty() && it != "0" }
+        albumAudioId?.let { extras["albumAudioId"] = it }
         // Kugou MV: MvHash is a non-empty string when an MV exists.
         d.optString("MvHash").ifEmpty { null }?.let { extras["mvId"] = it }
         val pic = d.optString("Image").ifEmpty { null }?.replace("{size}", "240")
@@ -245,13 +253,45 @@ private class KugouSearch(private val http: CatalogHttp) : SongCatalog {
     private fun decode(s: String) = s.replace("<em>", "").replace("</em>", "")
 }
 
-// MARK: - NetEase (music.163.com/api/search/get) ---------------------------------------------
+// MARK: - NetEase (EAPI cloudsearch/pc with legacy /api/search/get fallback) ------------------
 
 private class NetEaseSearch(private val http: CatalogHttp) : SongCatalog {
     override val source = SourceID.WY
 
     override suspend fun search(keyword: String, page: Int): List<Track> {
         val offset = (page - 1) * 30
+        val eapiTracks = runCatching { searchEapi(keyword, offset) }.getOrNull()
+        if (!eapiTracks.isNullOrEmpty()) return eapiTracks
+        return searchLegacy(keyword, offset)
+    }
+
+    /**
+     * Single-request NetEase EAPI `/eapi/cloudsearch/pc`: returns cover art (`al.picUrl`),
+     * qualities (`h` / `sq` / `hr`), duration (`dt`), and `mv` directly without a follow-up
+     * `/api/song/detail` call.
+     */
+    private suspend fun searchEapi(keyword: String, offset: Int): List<Track> {
+        val payload = JSONObject()
+            .put("s", keyword)
+            .put("type", 1)
+            .put("limit", 30)
+            .put("offset", offset)
+            .put("total", true)
+            .toString()
+        val params = NeteaseWeApi.encodeEapi(EAPI_SEARCH_PATH, payload)
+        val headers = mapOf(
+            "Referer" to "https://music.163.com/",
+            "Origin" to "https://music.163.com",
+            "User-Agent" to EAPI_UA,
+        )
+        val text = http.postForm("https://interface3.music.163.com/eapi/cloudsearch/pc", "params=$params", headers)
+        val root = JSONObject(text)
+        if (root.optInt("code", 200) != 200) return emptyList()
+        val songs = root.optJSONObject("result")?.optJSONArray("songs") ?: return emptyList()
+        return (0 until songs.length()).mapNotNull { buildEapi(songs.optJSONObject(it)) }
+    }
+
+    private suspend fun searchLegacy(keyword: String, offset: Int): List<Track> {
         // Only the *values* get URL-encoded — encoding the entire form string was double-encoding
         // the `=` and `&` separators, so the server received `s%3D...` and couldn't parse it
         // (silent empty result). Encode each value individually instead.
@@ -303,6 +343,37 @@ private class NetEaseSearch(private val http: CatalogHttp) : SongCatalog {
         }
     }
 
+    private fun buildEapi(d: JSONObject?): Track? {
+        d ?: return null
+        val id = d.opt("id")?.toString()?.ifEmpty { null } ?: return null
+        val artists = d.optJSONArray("ar") ?: d.optJSONArray("artists")
+        val singer = (0 until (artists?.length() ?: 0))
+            .mapNotNull { artists?.optJSONObject(it)?.optString("name") }
+            .filter { it.isNotEmpty() }.joinToString(" / ")
+        val album = d.optJSONObject("al") ?: d.optJSONObject("album")
+        val qs = mutableListOf(Quality.K128)
+        if (d.optJSONObject("h") != null || d.optJSONObject("hMusic") != null) qs.add(Quality.K320)
+        if (d.optJSONObject("sq") != null || d.optJSONObject("sqMusic") != null) qs.add(Quality.FLAC)
+        if (d.optJSONObject("hr") != null || d.optJSONObject("hrMusic") != null) qs.add(Quality.HIRES)
+        val extras = mutableMapOf<String, String>()
+        val mv = d.optLong("mv").takeIf { it > 0 } ?: d.optLong("mvid").takeIf { it > 0 }
+        mv?.toString()?.let { extras["mvId"] = it }
+        val durationMs = d.optInt("dt").takeIf { it > 0 } ?: d.optInt("duration").takeIf { it > 0 }
+        return Track(
+            id = Track.makeID(SourceID.WY, id),
+            name = d.optString("name", "未知"),
+            singer = singer.ifEmpty { "未知歌手" },
+            albumName = album?.optString("name")?.ifEmpty { null },
+            albumId = album?.opt("id")?.toString()?.ifEmpty { null },
+            source = SourceID.WY,
+            songmid = id,
+            duration = durationMs?.div(1000),
+            picURL = album?.optString("picUrl")?.ifEmpty { null },
+            qualities = qs,
+            extras = extras,
+        )
+    }
+
     private fun build(d: JSONObject?): Track? {
         d ?: return null
         val id = d.opt("id")?.toString() ?: return null
@@ -335,14 +406,115 @@ private class NetEaseSearch(private val http: CatalogHttp) : SongCatalog {
             extras = extras,
         )
     }
+
+    companion object {
+        private const val EAPI_SEARCH_PATH = "/api/cloudsearch/pc"
+        private const val EAPI_UA =
+            "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/2.10.2.200154"
+    }
 }
 
-// MARK: - QQ Music (u.y.qq.com musicu.fcg) ----------------------------------------------------
+// MARK: - QQ Music (u.y.qq.com musics.fcg zzcSign desktop search with Lite fallback) ----------
+
+private val QQ_ZZC_PART1_INDEXES = intArrayOf(23, 14, 6, 36, 16, 40, 7, 19)
+private val QQ_ZZC_PART2_INDEXES = intArrayOf(16, 1, 32, 12, 19, 27, 8, 5)
+private val QQ_ZZC_SCRAMBLE_VALUES = intArrayOf(
+    89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179,
+)
+private val qqSearchRandom = SecureRandom()
+
+/** QQ Music `musics.fcg?sign=...` zzc signature matching upstream LX Music (`tx/utils/crypto.js`). */
+internal fun qqZzcSign(text: String): String {
+    val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(Charsets.UTF_8))
+    val hash = digest.joinToString("") { "%02X".format(it) }
+    val part1 = buildString(QQ_ZZC_PART1_INDEXES.size) {
+        for (idx in QQ_ZZC_PART1_INDEXES) {
+            // Matches JS `hash[40] == undefined -> ""` when joining index 40 on a 40-char SHA-1 hex string.
+            hash.getOrNull(idx)?.let(::append)
+        }
+    }
+    val part2 = buildString(QQ_ZZC_PART2_INDEXES.size) {
+        for (idx in QQ_ZZC_PART2_INDEXES) {
+            hash.getOrNull(idx)?.let(::append)
+        }
+    }
+    val part3 = ByteArray(20) { i ->
+        (QQ_ZZC_SCRAMBLE_VALUES[i] xor (digest[i].toInt() and 0xFF)).toByte()
+    }
+    val b64Part = part3.toByteString().base64().replace(Regex("[/+=]"), "")
+    return "zzc$part1$b64Part$part2".lowercase(Locale.US)
+}
+
+/** Generate QQ Music PC-format searchid: 32 uppercase hex chars + 5 zero-padded digits. */
+internal fun generateQqSearchId(): String {
+    val hexBytes = ByteArray(16)
+    qqSearchRandom.nextBytes(hexBytes)
+    val guid = hexBytes.joinToString("") { "%02X".format(it) }
+    val suffix = qqSearchRandom.nextInt(100_000).toString().padStart(5, '0')
+    return guid + suffix
+}
 
 private class QQSearch(private val http: CatalogHttp) : SongCatalog {
     override val source = SourceID.TX
 
     override suspend fun search(keyword: String, page: Int): List<Track> {
+        val desktopTracks = runCatching { searchDesktop(keyword, page) }.getOrNull()
+        if (!desktopTracks.isNullOrEmpty()) return desktopTracks
+        return searchLite(keyword, page)
+    }
+
+    private suspend fun searchDesktop(keyword: String, page: Int): List<Track> {
+        val comm = JSONObject()
+            .put("_channelid", "0")
+            .put("_os_version", "6.2.9200-2")
+            .put("ct", "19")
+            .put("cv", "2151")
+            .put("guid", "1F70E520B2EAA7D25E11760783C53CA9")
+            .put("patch", "118")
+            .put("psrf_access_token_expiresAt", 0)
+            .put("psrf_qqaccess_token", "")
+            .put("psrf_qqopenid", "")
+            .put("psrf_qqunionid", "")
+            .put("tmeAppID", "qqmusic")
+            .put("tmeLoginType", 0)
+            .put("uin", "0")
+            .put("wid", "7223299733393904640")
+        val param = JSONObject()
+            .put("grp", 1)
+            .put("num_per_page", 30)
+            .put("page_num", page)
+            .put("query", keyword)
+            .put("remoteplace", "txt.newclient.top")
+            .put("search_type", 0)
+            .put("searchid", generateQqSearchId())
+        val reqBody = JSONObject()
+            .put("comm", comm)
+            .put(
+                "music.search.SearchCgiService",
+                JSONObject()
+                    .put("module", "music.search.SearchCgiService")
+                    .put("method", "DoSearchForQQMusicDesktop")
+                    .put("param", param),
+            )
+            .toString()
+        val sign = qqZzcSign(reqBody)
+        val headers = mapOf(
+            "User-Agent" to "QQMusic 14090508(android 12)",
+            "Referer" to "https://y.qq.com/",
+        )
+        val text = http.postJson("https://u.y.qq.com/cgi-bin/musics.fcg?sign=$sign", reqBody, headers)
+        val root = JSONObject(text)
+        if (root.optInt("code", -1) != 0) return emptyList()
+        val service = root.optJSONObject("music.search.SearchCgiService") ?: root.optJSONObject("req") ?: return emptyList()
+        if (service.optInt("code", -1) != 0) return emptyList()
+        val body = service.optJSONObject("data")?.optJSONObject("body") ?: return emptyList()
+        val songs = body.optJSONObject("song")?.optJSONArray("list")
+            ?: body.optJSONArray("item_song")
+            ?: return emptyList()
+        return (0 until songs.length()).mapNotNull { build(songs.optJSONObject(it)) }
+    }
+
+    private suspend fun searchLite(keyword: String, page: Int): List<Track> {
         val param = JSONObject()
             .put("query", keyword).put("num_per_page", 30).put("page_num", page)
             .put("search_type", 0).put("grp", 0).put("nqc_flag", 0)
@@ -367,8 +539,11 @@ private class QQSearch(private val http: CatalogHttp) : SongCatalog {
         val singer = (0 until (singers?.length() ?: 0))
             .mapNotNull { singers?.optJSONObject(it)?.optString("name") }
             .filter { it.isNotEmpty() }.joinToString(" / ")
+        val firstSingerMid = singers?.optJSONObject(0)?.optString("mid")?.ifEmpty { null }
         val album = d.optJSONObject("album")
-        val albumMid = album?.optString("mid")?.ifEmpty { null }
+        val albumMid = album?.optString("mid")?.takeIf {
+            it.isNotEmpty() && it != "000000000000000" && it != "空"
+        }
         val file = d.optJSONObject("file") ?: JSONObject()
         val qs = mutableListOf<Quality>()
         if (file.optLong("size_128mp3") > 0) qs.add(Quality.K128)
@@ -382,16 +557,21 @@ private class QQSearch(private val http: CatalogHttp) : SongCatalog {
         d.opt("id")?.toString()?.let { extras["songId"] = it }
         // QQ MV: optional `mv.vid` carries the MV id when present.
         d.optJSONObject("mv")?.optString("vid")?.ifEmpty { null }?.let { extras["mvId"] = it }
+        val picURL = when {
+            albumMid != null -> "https://y.gtimg.cn/music/photo_new/T002R300x300M000$albumMid.jpg"
+            firstSingerMid != null -> "https://y.gtimg.cn/music/photo_new/T001R300x300M000$firstSingerMid.jpg"
+            else -> null
+        }
         return Track(
             id = Track.makeID(SourceID.TX, mid),
-            name = d.optString("name", "未知"),
+            name = d.optString("title").ifEmpty { d.optString("name", "未知") },
             singer = singer.ifEmpty { "未知" },
             albumName = album?.optString("name")?.ifEmpty { null },
             albumId = album?.opt("id")?.toString(),
             source = SourceID.TX,
             songmid = mid,
             duration = d.optInt("interval").takeIf { it > 0 },
-            picURL = albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" },
+            picURL = picURL,
             qualities = qs,
             extras = extras,
         )

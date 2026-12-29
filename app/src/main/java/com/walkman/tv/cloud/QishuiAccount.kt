@@ -262,8 +262,9 @@ class QishuiAccount(
         }
     }
 
-    private suspend fun ensureFreshSession(session: Session): Session {
-        if (session.expiresAt >= System.currentTimeMillis() + 3600_000L) return session
+    private suspend fun ensureFreshSession(session: Session, force: Boolean = false): Session {
+        if (!force && session.expiresAt >= System.currentTimeMillis() + 3600_000L) return session
+        if (session.accessCode.isBlank()) return session
         return runCatching {
             withContext(Dispatchers.IO) {
                 val url = platformUrl(
@@ -300,7 +301,7 @@ class QishuiAccount(
                 refreshed
             }
         }.getOrElse {
-            Log.w(TAG, "session refresh failed, continuing with current ticket: ${it.message}")
+            runCatching { Log.w(TAG, "session refresh failed, continuing with current ticket: ${it.message}") }
             session
         }
     }
@@ -625,14 +626,19 @@ class QishuiAccount(
                     }
                 }
                 for (item in videoItems) {
-                    if (isEncryptedAudio(item)) continue
+                    if (QishuiProtocol.isEncryptedAudio(item)) continue
                     val u = QishuiProtocol.decodeMediaUrl(
                         item.optString("main_url"),
                         item.optString("backup_url_1"),
                         item.optString("url"),
+                        item.optString("MainPlayUrl"),
+                        item.optString("BackupPlayUrl"),
                     ) ?: continue
                     val meta = item.optJSONObject("video_meta")
-                    val qRank = qishuiQualityRank(meta?.optString("quality") ?: item.optString("definition"))
+                    val qLabel = meta?.optString("quality")?.ifBlank { null }
+                        ?: item.optString("definition").ifBlank { null }
+                        ?: item.optString("quality")
+                    val qRank = QishuiProtocol.qualityRank(qLabel)
                     val br = meta?.optLong("bitrate", 0L) ?: item.optLong("bitrate", 0L)
                     candidates += Candidate(u, qRank, br)
                 }
@@ -648,14 +654,18 @@ class QishuiAccount(
                         if (piList != null) {
                             for (i in 0 until piList.length()) {
                                 val item = piList.optJSONObject(i) ?: continue
-                                if (isEncryptedAudio(item)) continue
+                                if (QishuiProtocol.isEncryptedAudio(item)) continue
                                 val u = QishuiProtocol.decodeMediaUrl(
                                     item.optString("MainPlayUrl"),
                                     item.optString("BackupPlayUrl"),
+                                    item.optString("main_url"),
+                                    item.optString("backup_url_1"),
                                 ) ?: continue
                                 candidates += Candidate(
                                     url = u,
-                                    rank = qishuiQualityRank(item.optString("Quality")),
+                                    rank = QishuiProtocol.qualityRank(
+                                        item.optString("Quality").ifBlank { item.optString("Definition") },
+                                    ),
                                     bitrate = item.optLong("Bitrate", 0L),
                                 )
                             }
@@ -701,24 +711,6 @@ class QishuiAccount(
         return arr.optJSONObject(0)?.optJSONObject("track_entity")
     }
 
-    private fun isEncryptedAudio(item: JSONObject): Boolean {
-        val encInfo = item.optJSONObject("encrypt_info")
-        if (encInfo != null) {
-            if (encInfo.optBoolean("encrypt", false)) return true
-            if (encInfo.optString("spade_a").isNotBlank()) return true
-        }
-        if (item.optString("PlayAuth").isNotBlank()) return true
-        if (item.optInt("Encrypt", 0) != 0) return true
-        return false
-    }
-
-    private fun qishuiQualityRank(raw: String?): Int = when (raw?.lowercase()) {
-        "hi_res", "hires" -> 3
-        "lossless" -> 2
-        "higher", "highest", "high" -> 1
-        else -> 0
-    }
-
     // MARK: - HTTP / Protocol Plumbing
 
     private suspend fun clientToken(forceRefresh: Boolean = false): String = tokenMutex.withLock {
@@ -737,6 +729,30 @@ class QishuiAccount(
         token
     }
 
+    private fun executeAuthedPost(path: String, body: JSONObject, session: Session): JSONObject {
+        val payload = JSONObject(body.toString())
+        val commonParams = JSONObject()
+        if (session.id.isNotBlank()) commonParams.put("user_id", session.id)
+        payload.put("common_params", commonParams)
+        val payloadBytes = payload.toString().toRequestBody(JSON_MEDIA)
+        val url = platformUrl("https://open.douyin.com", path, emptyMap(), session.deviceId)
+        val headers = QishuiProtocol.buildGuardHeaders(
+            ticket = session.ticket,
+            guardKeyB64 = session.guardKeyB64,
+            guardCert = session.guardCert,
+            guardTsSign = session.guardTsSign,
+            path = path,
+        )
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", QishuiProtocol.UA)
+            .apply { headers.forEach { (k, v) -> header(k, v) } }
+            .post(payloadBytes)
+            .build()
+        val resp = executeJson(req)
+        return resp.optJSONObject("data") ?: JSONObject()
+    }
+
     private suspend fun platformPost(
         path: String,
         body: JSONObject,
@@ -752,33 +768,29 @@ class QishuiAccount(
         }
 
         if (authSession != null) {
-            val authedResult = runCatching {
-                val payload = JSONObject(body.toString())
-                val commonParams = JSONObject()
-                if (authSession.id.isNotBlank()) commonParams.put("user_id", authSession.id)
-                payload.put("common_params", commonParams)
-                val payloadBytes = payload.toString().toRequestBody(JSON_MEDIA)
-                val url = platformUrl("https://open.douyin.com", path, emptyMap(), authSession.deviceId)
-                val headers = QishuiProtocol.buildGuardHeaders(
-                    ticket = authSession.ticket,
-                    guardKeyB64 = authSession.guardKeyB64,
-                    guardCert = authSession.guardCert,
-                    guardTsSign = authSession.guardTsSign,
-                    path = path,
-                )
-                val req = Request.Builder()
-                    .url(url)
-                    .header("User-Agent", QishuiProtocol.UA)
-                    .apply { headers.forEach { (k, v) -> header(k, v) } }
-                    .post(payloadBytes)
-                    .build()
-                val resp = executeJson(req)
-                resp.optJSONObject("data") ?: JSONObject()
+            var currentSession: Session = authSession
+            var authedResult: Result<JSONObject> = Result.failure(IllegalStateException("汽水认证请求未执行"))
+            for (attempt in 0..1) {
+                authedResult = runCatching { executeAuthedPost(path, body, currentSession) }
+                if (authedResult.isSuccess) break
+                val upstreamErr = authedResult.exceptionOrNull() as? QishuiUpstreamException
+                if (attempt == 0 && explicitSession == null && upstreamErr != null &&
+                    QishuiProtocol.isAuthErrorCode(upstreamErr.code)
+                ) {
+                    val refreshed = ensureFreshSession(currentSession, force = true)
+                    if (refreshed.ticket != currentSession.ticket || refreshed.accessCode != currentSession.accessCode) {
+                        currentSession = refreshed
+                        continue
+                    }
+                }
+                break
             }
             if (authedResult.isSuccess || requireAuth || explicitSession != null) {
                 return authedResult.getOrThrow()
             }
-            Log.w(TAG, "Authed Qishui POST $path failed, falling back to guest token: ${authedResult.exceptionOrNull()?.message}")
+            runCatching {
+                Log.w(TAG, "Authed Qishui POST $path failed, falling back to guest token: ${authedResult.exceptionOrNull()?.message}")
+            }
         }
 
         // Public / feed / catalog call using guest client_token.
@@ -802,7 +814,7 @@ class QishuiAccount(
                 return resp.optJSONObject("data") ?: JSONObject()
             } catch (e: QishuiUpstreamException) {
                 lastError = e
-                if (e.code == 28001008 && attempt == 0) {
+                if (QishuiProtocol.isAuthErrorCode(e.code) && attempt == 0) {
                     cachedClientToken = null
                     continue
                 }
@@ -1014,12 +1026,37 @@ object QishuiProtocol {
     const val PREFIX = "/api/luna/v1/platform"
     const val CLIENT_KEY = "aw4bbxfujo741d09"
 
+    /** Upstream Qishui Car OpenSDK token/ticket expiration & invalid-auth error codes. */
+    val AUTH_RETRY_CODES: Set<Int> = setOf(28001003, 28001007, 28001008, 10007)
+
     private val random = SecureRandom()
     private val krcLineRegex = Regex("""^\[(\d+),(\d+)](.*)$""")
     private val krcWordTagRegex = Regex("""<\d+,\d+,\d+>""")
 
     data class GeneratedGuard(val privateKeyPkcs8B64: String, val csrB64: String)
     data class GuardServerData(val ticket: String, val guardTsSign: String, val guardCert: String)
+
+    fun isAuthErrorCode(code: Int): Boolean = code in AUTH_RETRY_CODES
+
+    fun isEncryptedAudio(item: JSONObject): Boolean {
+        val encInfo = item.optJSONObject("encrypt_info")
+        if (encInfo != null) {
+            if (encInfo.optBoolean("encrypt", false)) return true
+            if (encInfo.optString("spade_a").isNotBlank()) return true
+            if (encInfo.optString("SpadeA").isNotBlank()) return true
+        }
+        if (item.optString("spade_a").isNotBlank() || item.optString("SpadeA").isNotBlank()) return true
+        if (item.optString("PlayAuth").isNotBlank() || item.optString("play_auth").isNotBlank()) return true
+        if (item.optInt("Encrypt", 0) != 0 || item.optBoolean("encrypt", false)) return true
+        return false
+    }
+
+    fun qualityRank(raw: String?): Int = when (raw?.trim()?.lowercase()) {
+        "hi_res", "hires" -> 3
+        "lossless" -> 2
+        "higher", "highest", "high" -> 1
+        else -> 0
+    }
 
     fun createDeviceId(): String {
         val bytes = ByteArray(8)

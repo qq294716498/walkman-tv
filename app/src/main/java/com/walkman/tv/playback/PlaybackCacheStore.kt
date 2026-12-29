@@ -1,6 +1,12 @@
 package com.walkman.tv.playback
 
 import android.content.Context
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import com.walkman.tv.data.model.Quality
 import com.walkman.tv.data.model.Track
 import kotlinx.coroutines.Dispatchers
@@ -9,17 +15,22 @@ import java.io.File
 import java.security.MessageDigest
 
 /**
- * App-private audio playback cache stored under `context.cacheDir/audio_cache/`.
+ * App-private audio playback cache stored under `context.cacheDir/audio_cache/` plus a sparse
+ * Media3 [SimpleCache] under `context.cacheDir/stream_upgrade_cache/` for incremental range-based
+ * prebuffering of upgraded high-resolution streams.
  *
  * - Automatically removed by Android when the app is uninstalled.
  * - Caches played tracks in the background so replaying listened songs starts instantaneously
  *   with zero network buffering.
- * - Enforces an LRU size budget ([MAX_CACHE_BYTES]) so TV internal storage never fills up.
+ * - Enforces an LRU size budget ([MAX_CACHE_BYTES] for full tracks, [MAX_STREAM_CACHE_BYTES] for
+ *   range stream buffers) so TV internal storage never fills up.
  * - Exposed in Settings so the user can inspect cache size and clear it anytime.
  */
+@OptIn(UnstableApi::class)
 class PlaybackCacheStore(
     context: Context,
     private val maxCacheBytes: Long = MAX_CACHE_BYTES,
+    private val maxStreamCacheBytes: Long = MAX_STREAM_CACHE_BYTES,
 ) {
     data class CachedEntry(
         val file: File,
@@ -31,8 +42,41 @@ class PlaybackCacheStore(
         val totalBytes: Long,
     )
 
-    private val cacheRoot = File(context.applicationContext.cacheDir, "audio_cache")
-    private val legacyPreloadRoot = File(context.applicationContext.cacheDir, "upgrade_preload")
+    private val appContext = context.applicationContext
+    private val cacheRoot = File(appContext.cacheDir, "audio_cache")
+    private val legacyPreloadRoot = File(appContext.cacheDir, "upgrade_preload")
+    private val streamCacheRoot = File(appContext.cacheDir, "stream_upgrade_cache")
+
+    private val streamCacheLock = Any()
+    @Volatile private var streamCacheInstance: SimpleCache? = null
+    @Volatile private var streamCacheInitAttempted = false
+
+    /**
+     * Shared Media3 [SimpleCache] for sparse byte-range caching (file header + from current
+     * playback position onwards). Returns null if initialization fails on a restricted filesystem,
+     * in which case ExoPlayer falls back to direct HTTP streaming without crashing.
+     */
+    fun getOrCreateStreamCache(): SimpleCache? {
+        streamCacheInstance?.let { return it }
+        if (streamCacheInitAttempted) return null
+        return synchronized(streamCacheLock) {
+            streamCacheInstance?.let { return@synchronized it }
+            if (streamCacheInitAttempted) return@synchronized null
+            streamCacheInitAttempted = true
+            runCatching {
+                streamCacheRoot.mkdirs()
+                SimpleCache(
+                    streamCacheRoot,
+                    LeastRecentlyUsedCacheEvictor(maxStreamCacheBytes),
+                    StandaloneDatabaseProvider(appContext),
+                )
+            }.onFailure { e ->
+                Log.w(TAG, "SimpleCache init failed, falling back to direct HTTP: ${e.message}")
+            }.getOrNull().also {
+                streamCacheInstance = it
+            }
+        }
+    }
 
     fun findCached(track: Track): CachedEntry? {
         val key = keyFor(track)
@@ -72,7 +116,11 @@ class PlaybackCacheStore(
         val files = cacheRoot.listFiles { f -> f.isFile && f.name.endsWith(".audio") } ?: emptyArray()
         var total = 0L
         for (f in files) total += f.length()
-        CacheStats(trackCount = files.size, totalBytes = total)
+        val streamBytes = synchronized(streamCacheLock) {
+            streamCacheInstance?.let { runCatching { it.cacheSpace }.getOrDefault(0L) }
+                ?: directorySizeBytes(streamCacheRoot)
+        }
+        CacheStats(trackCount = files.size, totalBytes = total + streamBytes)
     }
 
     suspend fun clearAll(): CacheStats = withContext(Dispatchers.IO) {
@@ -80,7 +128,36 @@ class PlaybackCacheStore(
             cacheRoot.listFiles()?.forEach { it.delete() }
             legacyPreloadRoot.listFiles()?.forEach { it.delete() }
         }
+        synchronized(streamCacheLock) {
+            val active = streamCacheInstance
+            if (active != null) {
+                runCatching {
+                    active.keys.toList().forEach { key ->
+                        runCatching { active.removeResource(key) }
+                    }
+                }
+            } else {
+                runCatching { streamCacheRoot.deleteRecursively() }
+            }
+        }
         CacheStats(trackCount = 0, totalBytes = 0L)
+    }
+
+    fun release() {
+        synchronized(streamCacheLock) {
+            runCatching { streamCacheInstance?.release() }
+            streamCacheInstance = null
+            streamCacheInitAttempted = false
+        }
+    }
+
+    private fun directorySizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        var sum = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile) sum += f.length()
+        }
+        return sum
     }
 
     private fun enforceSizeLimitLocked(keepKey: String) {
@@ -107,7 +184,9 @@ class PlaybackCacheStore(
     }
 
     companion object {
+        private const val TAG = "PlaybackCacheStore"
         const val MAX_CACHE_BYTES: Long = 2L * 1024 * 1024 * 1024 // 2 GB
+        const val MAX_STREAM_CACHE_BYTES: Long = 256L * 1024 * 1024 // 256 MB sparse range buffer cache
         private const val MIN_VALID_BYTES: Long = 16_384L
 
         fun formatBytes(bytes: Long): String = when {

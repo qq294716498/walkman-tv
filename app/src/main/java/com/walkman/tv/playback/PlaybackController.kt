@@ -2,6 +2,7 @@ package com.walkman.tv.playback
 
 import android.content.Context
 import android.content.Intent
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -9,29 +10,46 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.preload.PreloadException
+import androidx.media3.exoplayer.source.preload.PreloadMediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import com.walkman.tv.data.store.PlaybackSnapshot
 import com.walkman.tv.data.model.Quality
+import com.walkman.tv.data.model.SourceID
 import com.walkman.tv.data.model.Track
 import com.walkman.tv.source.ResolveOrigin
 import com.walkman.tv.source.ResolvedTrack
 import com.walkman.tv.source.SourceManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 enum class RepeatMode { OFF, ALL, ONE }
@@ -60,6 +78,7 @@ data class PlaybackState(
  * track's URL lazily via [SourceManager] on switch (URLs expire), records history, loads lyrics,
  * and reuses the same player for MV video.
  */
+@OptIn(UnstableApi::class)
 class PlaybackController(
     context: Context,
     private val sources: SourceManager,
@@ -112,9 +131,81 @@ class PlaybackController(
      *  厂商硬件解码器的闪退或无声问题。解码器在每次准备新歌时挑选，所以切换后从下一首开始生效。 */
     @Volatile var forceSoftwareDecoding: Boolean = false
 
-    val player: ExoPlayer = buildPlayer(context.applicationContext, audioLevelProcessor, { forceSoftwareDecoding })
-
     private val appContext = context.applicationContext
+
+    // Allow http <-> https 302 redirects (common across Kuwo/NetEase/QQ/Qishui CDNs),
+    // send a standard browser UA so strict CDNs don't stall/reject ExoPlayer's default UA,
+    // and bound connect/read timeouts so dead streams never hang indefinitely at 00:00.
+    private val httpDataSourceFactory: DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
+        .setAllowCrossProtocolRedirects(true)
+        .setConnectTimeoutMs(10_000)
+        .setReadTimeoutMs(12_000)
+        .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+
+    /** Direct (uncached) factory used for MV videos so video segments never evict audio buffers. */
+    private val directMediaSourceFactory: MediaSource.Factory = DefaultMediaSourceFactory(
+        DefaultDataSource.Factory(appContext, httpDataSourceFactory),
+    )
+
+    /**
+     * Audio factory wrapping HTTP streams with Media3 [SimpleCache] (sparse byte-range cache) so
+     * position-aware background preloading and seamless handoff reuse cached header + audio ranges
+     * immediately. `file://` and `content://` bypass [CacheDataSource] via [DefaultDataSource].
+     */
+    private val audioMediaSourceFactory: MediaSource.Factory = run {
+        val streamCache = cacheStore?.getOrCreateStreamCache()
+        if (streamCache != null) {
+            val cacheDataSourceFactory = CacheDataSource.Factory()
+                .setCache(streamCache)
+                .setUpstreamDataSourceFactory(httpDataSourceFactory)
+                .setCacheReadDataSourceFactory(FileDataSource.Factory())
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            DefaultMediaSourceFactory(DefaultDataSource.Factory(appContext, cacheDataSourceFactory))
+        } else {
+            directMediaSourceFactory
+        }
+    }
+
+    val player: ExoPlayer = buildPlayer(
+        appContext = appContext,
+        mediaSourceFactory = audioMediaSourceFactory,
+        levelProcessor = audioLevelProcessor,
+        softwareOnly = { forceSoftwareDecoding },
+    )
+
+    private val preloadBandwidthMeter by lazy { DefaultBandwidthMeter.getSingletonInstance(appContext) }
+    private var preloadTrackSelectorInstance: DefaultTrackSelector? = null
+    @Volatile private var activePreloadSource: PreloadMediaSource? = null
+
+    private fun getOrCreatePreloadTrackSelector(): DefaultTrackSelector {
+        preloadTrackSelectorInstance?.let { return it }
+        return DefaultTrackSelector(appContext).apply {
+            init({}, preloadBandwidthMeter)
+            preloadTrackSelectorInstance = this
+        }
+    }
+
+    private fun releaseActivePreloadSource() {
+        val src = activePreloadSource
+        activePreloadSource = null
+        if (src != null) runCatching { src.releasePreloadMediaSource() }
+    }
+
+    /**
+     * Dedicated [LoadControl] for [PreloadMediaSource].
+     *
+     * Media3's `PreloadMediaSource` passes the absolute `mediaPeriod.getBufferedPositionUs()`
+     * (not relative to `startPositionUs`) into `LoadControl.shouldContinueLoading`, which would
+     * cause `DefaultLoadControl`'s 50s cap to refuse preloading past 00:50 of a song. Bounding by
+     * allocated bytes lets preloading work identically at any playback position while our
+     * [PreloadMediaSource.PreloadControl] governs exact buffered duration ahead of playback.
+     */
+    private class UpgradePreloadLoadControl(
+        private val maxBufferBytes: Int = 32 * 1024 * 1024,
+    ) : DefaultLoadControl() {
+        override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
+            getAllocator(parameters.playerId).totalBytesAllocated < maxBufferBytes
+    }
 
     private companion object {
         /** ExoPlayer error codes that point at transient network issues — connection drops,
@@ -136,7 +227,7 @@ class PlaybackController(
          *
          * - Larger LoadControl buffers (60s max / 30s min target) so a Hi-Res FLAC at
          *   ~10 Mbps doesn't constantly underrun on slower connections; the start
-         *   threshold (3s) keeps perceived play latency low.
+         *   threshold (1.5s) keeps perceived play latency low.
          * - DefaultAudioSink with audio offload enabled — on Android 10+ the OS will
          *   route bit-perfect PCM/FLAC to dedicated DSP/HDMI passthrough when the
          *   downstream device can decode it, preserving 24-bit / 96-192 kHz tracks
@@ -147,6 +238,7 @@ class PlaybackController(
          */
         fun buildPlayer(
             appContext: android.content.Context,
+            mediaSourceFactory: MediaSource.Factory,
             levelProcessor: AudioLevelProcessor,
             softwareOnly: () -> Boolean,
         ): ExoPlayer {
@@ -159,18 +251,6 @@ class PlaybackController(
                 )
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
-
-            // Allow http <-> https 302 redirects (common across Kuwo/NetEase/QQ/Qishui CDNs),
-            // send a standard browser UA so strict CDNs don't stall/reject ExoPlayer's default UA,
-            // and bound connect/read timeouts so dead streams never hang indefinitely at 00:00.
-            val httpDataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(10_000)
-                .setReadTimeoutMs(12_000)
-                .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
-            val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                androidx.media3.datasource.DefaultDataSource.Factory(appContext, httpDataSourceFactory),
-            )
 
             // Prefer bundled FLAC/OPUS/VORBIS extension renderers over MediaCodec; pipe audio at
             // float precision so 24-bit sources don't get prematurely truncated to 16-bit PCM.
@@ -284,6 +364,7 @@ class PlaybackController(
         probeJob = null
         qualityUpgradeJob?.cancel()
         qualityUpgradeJob = null
+        releaseActivePreloadSource()
         cacheJob?.cancel()
         cacheJob = null
         stallWatchdogJob?.cancel()
@@ -462,6 +543,15 @@ class PlaybackController(
             _state.value = _state.value.copy(positionMs = 0)
         }
         val effectivePreferred = qualityCap ?: preferredQuality
+        val isManualQualitySwitch = qualityCap != null && !recovery.recovering
+        val resolveStartQuality = PlaybackUpgradePolicy.initialPlayQuality(
+            source = track.source,
+            preferred = effectivePreferred,
+            isManualQualitySwitch = isManualQualitySwitch,
+        )
+        val startedFastOnQishui = track.source == SourceID.QS &&
+            !isManualQualitySwitch &&
+            Quality.rank(resolveStartQuality) > Quality.rank(effectivePreferred)
         val preservedWarning = if (recovery.recovering) _state.value.warning else null
         _state.value = _state.value.copy(
             index = index,
@@ -510,7 +600,7 @@ class PlaybackController(
                 )
                 else -> runCatching {
                     sources.resolveMusicURL(
-                        track, effectivePreferred,
+                        track, resolveStartQuality,
                         excludeScriptIds = excludeScriptIds,
                         excludeDirectSources = session.excludedDirectSources,
                         excludeUrls = session.rejectedUrls,
@@ -520,6 +610,7 @@ class PlaybackController(
             ensureActive()
             if (generation != playbackGeneration) return@launch
             val isFromCache = localUrl == null && cached != null
+            val usedFastStart = startedFastOnQishui && localUrl == null
             runCatching {
                 playResolvedOrFail(
                     track = track,
@@ -528,6 +619,7 @@ class PlaybackController(
                     targetQualityForUpgrade = preferredQuality,
                     isFromCache = isFromCache,
                     usedExcludedScripts = excludeScriptIds.isNotEmpty(),
+                    startedFastOnQishui = usedFastStart,
                 )
             }.onFailure { e ->
                 android.util.Log.e("PlaybackController", "playAt crashed", e)
@@ -543,12 +635,13 @@ class PlaybackController(
         targetQualityForUpgrade: Quality = preferredQuality,
         isFromCache: Boolean = false,
         usedExcludedScripts: Boolean = false,
+        startedFastOnQishui: Boolean = false,
     ) {
         resolved.onSuccess { r ->
                 val gen = playbackGeneration
                 val item = buildMediaItem(track, r.url)
                 activeStream = r
-                player.setMediaItem(item)
+                player.setMediaSource(directMediaSourceFactory.createMediaSource(item))
                 if (resumePositionMs > 0L) {
                     player.seekTo(resumePositionMs)
                 }
@@ -580,27 +673,39 @@ class PlaybackController(
                                     targetQuality = targetQualityForUpgrade,
                                     currentResolved = r.copy(quality = measured),
                                     generation = gen,
+                                    startedFastOnQishui = startedFastOnQishui,
                                 )
                             }
                         }
                     }
                 }
                 player.playWhenReady = true
+                val canUpgrade = !recovery.recovering && (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
+                    Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)
+                val initialWarning = r.warning ?: if (startedFastOnQishui && canUpgrade) {
+                    "已先以 ${r.quality.displayName} 播放，后台查找更高音质…"
+                } else {
+                    null
+                }
                 _state.value = _state.value.copy(
                     resolving = false,
-                    warning = r.warning,
+                    warning = initialWarning,
                     originLabel = if (isFromCache) "本地缓存" else r.origin.label,
                     quality = r.quality,
                 )
 
-                // If playback had to downgrade below preferred quality (including lower-tier cache,
-                // or < SQ where secondary scripts are automatically searched), keep playing
-                // immediately while silently searching for a higher-quality stream, preloading it,
-                // and switching seamlessly at the same position.
-                val canUpgrade = !recovery.recovering && (r.origin != ResolveOrigin.LocalFile || isFromCache) &&
-                    Quality.rank(r.quality) > Quality.rank(targetQualityForUpgrade)
+                // If playback started below preferred quality (including Qishui FLAC24 fast-start,
+                // lower-tier cache, or < SQ), keep playing immediately while silently finding a
+                // verified higher-quality stream, pre-buffering from the current playback position
+                // onwards, and swapping cleanly once enough buffer is ready.
                 if (canUpgrade) {
-                    scheduleBackgroundQualityUpgrade(track, targetQualityForUpgrade, r, gen)
+                    scheduleBackgroundQualityUpgrade(
+                        track = track,
+                        targetQuality = targetQualityForUpgrade,
+                        currentResolved = r,
+                        generation = gen,
+                        startedFastOnQishui = startedFastOnQishui,
+                    )
                 } else if (r.url.startsWith("http")) {
                     // Cache every listened online track into app-private cacheDir in the background
                     // so future plays are instant and cache vanishes cleanly on uninstall.
@@ -624,9 +729,10 @@ class PlaybackController(
             }
     }
 
-    private fun buildMediaItem(track: Track, url: String): MediaItem =
+    private fun buildMediaItem(track: Track, url: String, cacheKey: String? = null): MediaItem =
         MediaItem.Builder()
             .setUri(url)
+            .apply { if (cacheKey != null) setCustomCacheKey(cacheKey) }
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(track.name)
@@ -636,6 +742,12 @@ class PlaybackController(
                     .build(),
             )
             .build()
+
+    private fun streamCacheKey(track: Track, quality: Quality, url: String): String {
+        val raw = "${track.id}|${quality.key}|$url"
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return "st_" + digest.take(12).joinToString("") { "%02x".format(it) }
+    }
 
     private fun preloadCacheDir(): java.io.File = java.io.File(appContext.cacheDir, "upgrade_preload")
 
@@ -670,87 +782,369 @@ class PlaybackController(
         }
     }
 
+    private sealed interface PreloadOutcome {
+        data class Ready(val bufferedEndMs: Long, val loadedToEnd: Boolean) : PreloadOutcome
+        data class Failed(val reason: String) : PreloadOutcome
+    }
+
+    private enum class UpgradeSwitchOutcome {
+        SWITCHED,
+        REPRELOAD_NEEDED,
+        TRACK_ENDING,
+        FAILED,
+        ABORTED,
+    }
+
+    private fun isStillCurrentTrack(trackId: String, generation: Long): Boolean =
+        playbackGeneration == generation && _state.value.currentTrack?.id == trackId && !_state.value.isMv
+
+    private fun clearSearchingWarningIfPresent() {
+        val w = _state.value.warning ?: return
+        if (w.contains("后台查找")) {
+            _state.value = _state.value.copy(warning = null)
+        }
+    }
+
     private fun scheduleBackgroundQualityUpgrade(
         track: Track,
         targetQuality: Quality,
         currentResolved: ResolvedTrack,
         generation: Long,
+        startedFastOnQishui: Boolean = false,
     ) {
         qualityUpgradeJob?.cancel()
+        releaseActivePreloadSource()
         cacheJob?.cancel()
         cacheJob = null
         qualityUpgradeJob = scope.launch {
-            // Let the downgraded stream start smoothly first.
-            delay(600)
-            if (playbackGeneration != generation || _state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
+            // Let the initial stream settle before issuing background upgrade probes.
+            delay(400)
+            if (!isStillCurrentTrack(track.id, generation)) return@launch
 
-            val excludeSource = (currentResolved.origin as? ResolveOrigin.OtherSource)?.source
-            val upgrade = runCatching {
-                sources.findHigherQualityUpgrade(
-                    track = track,
-                    preferred = targetQuality,
-                    currentQuality = currentResolved.quality,
-                    excludeSource = excludeSource,
-                    currentScriptId = currentResolved.origin.scriptIdOrNull,
-                )
-            }.getOrNull()
+            // Give the in-flight header probe a short window so we compare against the real
+            // measured quality (catches scripts that claimed FLAC24/FLAC but returned MP3).
+            val inFlightProbe = probeJob
+            if (inFlightProbe != null && inFlightProbe.isActive) {
+                withTimeoutOrNull(1_200L) { inFlightProbe.join() }
+            }
+            if (!isStillCurrentTrack(track.id, generation)) return@launch
 
-            if (playbackGeneration != generation || _state.value.currentTrack?.id != track.id || _state.value.isMv) return@launch
-
-            if (upgrade == null) {
-                // No higher-quality alternative available; gently cache the playing stream instead.
+            val effectiveCurrentQuality = displayQuality(currentResolved.quality, _audioSpec.value)
+                ?: currentResolved.quality
+            val currentRank = Quality.rank(effectiveCurrentQuality)
+            if (currentRank <= Quality.rank(targetQuality)) {
+                clearSearchingWarningIfPresent()
                 if (currentResolved.url.startsWith("http")) {
-                    scheduleBackgroundTrackCache(track, currentResolved.url, currentResolved.quality, generation)
+                    scheduleBackgroundTrackCache(track, currentResolved.url, effectiveCurrentQuality, generation)
                 }
                 return@launch
             }
 
-            // Fully preload the higher-quality stream into local cache BEFORE switching ExoPlayer,
-            // so switching to the local file URI is instant with zero network rebuffer stall.
-            val probe = audioSpecProbe ?: return@launch
-            val store = cacheStore
-            val localFile = if (store != null) {
-                store.targetFileFor(track)
+            // Skip upgrading if the track is already near its outro.
+            if (PlaybackUpgradePolicy.computePreloadStartMs(
+                    currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+                    durationMs = player.duration.coerceAtLeast(0L),
+                    isPlaying = player.isPlaying,
+                ) == null
+            ) {
+                clearSearchingWarningIfPresent()
+                return@launch
+            }
+
+            // If Qishui fast-start fell through to another platform capped at FLAC24, keep that
+            // platform eligible for higher tiers (MASTER..HIRES) in the background.
+            val excludeSource = if (startedFastOnQishui) {
+                null
             } else {
-                val fileName = "up_${System.currentTimeMillis()}_${track.id.hashCode().toUInt()}.audio"
-                clearOldPreloadFiles(keepName = fileName)
-                java.io.File(preloadCacheDir(), fileName)
+                (currentResolved.origin as? ResolveOrigin.OtherSource)?.source
             }
+            val probe = audioSpecProbe
+            val rejectedUrls = mutableSetOf(currentResolved.url)
 
-            val preloadResult = probe.preloadToFile(upgrade.url, localFile)
-            if (playbackGeneration != generation || _state.value.currentTrack?.id != track.id || _state.value.isMv) {
-                if (store == null) runCatching { localFile.delete() }
-                return@launch
-            }
-            if (!preloadResult.playable || !localFile.exists()) {
-                if (store == null) runCatching { localFile.delete() }
-                if (currentResolved.url.startsWith("http")) {
-                    scheduleBackgroundTrackCache(track, currentResolved.url, currentResolved.quality, generation)
+            for (attempt in 0 until 2) {
+                if (!isStillCurrentTrack(track.id, generation)) return@launch
+
+                val upgrade = runCatching {
+                    sources.findHigherQualityUpgrade(
+                        track = track,
+                        preferred = targetQuality,
+                        currentQuality = effectiveCurrentQuality,
+                        excludeSource = excludeSource,
+                        currentScriptId = currentResolved.origin.scriptIdOrNull,
+                        startedFastOnQishui = startedFastOnQishui,
+                        excludeUrls = rejectedUrls,
+                        verifyCandidate = { candidate ->
+                            if (probe == null) {
+                                SourceManager.VerifiedUpgrade(candidate, candidate.quality)
+                            } else {
+                                val check = probe.verifyPlayableAndProbe(candidate.url)
+                                if (!check.playable) {
+                                    null
+                                } else {
+                                    val measured = displayQuality(candidate.quality, check.spec) ?: candidate.quality
+                                    if (Quality.rank(measured) < currentRank) {
+                                        SourceManager.VerifiedUpgrade(
+                                            track = candidate.copy(quality = measured),
+                                            effectiveQuality = measured,
+                                            spec = check.spec,
+                                        )
+                                    } else {
+                                        // Reject fake-downgraded streams that aren't actually better.
+                                        null
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }.getOrNull()
+
+                if (!isStillCurrentTrack(track.id, generation)) return@launch
+
+                if (upgrade == null) {
+                    clearSearchingWarningIfPresent()
+                    if (currentResolved.url.startsWith("http")) {
+                        scheduleBackgroundTrackCache(track, currentResolved.url, effectiveCurrentQuality, generation)
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            if (store != null) {
-                store.commit(track, upgrade.quality)
+
+                // Pre-buffer starting from the current playback position (+ short lead) via Media3
+                // PreloadMediaSource + SimpleCache — avoids downloading already-played intro bytes
+                // and swaps as soon as ~8s ahead is buffered instead of waiting for 100% of the file.
+                val outcome = prebufferAndSwitchUpgrade(track, upgrade, generation)
+                when (outcome) {
+                    UpgradeSwitchOutcome.SWITCHED -> return@launch
+                    UpgradeSwitchOutcome.ABORTED -> return@launch
+                    UpgradeSwitchOutcome.TRACK_ENDING -> {
+                        clearSearchingWarningIfPresent()
+                        return@launch
+                    }
+                    UpgradeSwitchOutcome.REPRELOAD_NEEDED, UpgradeSwitchOutcome.FAILED -> {
+                        rejectedUrls.add(upgrade.track.url)
+                    }
+                }
             }
 
-            val resumePos = player.currentPosition.coerceAtLeast(0L)
-            val wasPlaying = player.playWhenReady
-            val localUri = android.net.Uri.fromFile(localFile).toString()
-            val upgradeItem = buildMediaItem(track, localUri)
-            activeStream = upgrade
-            probingUrl = localUri
-            probeJob?.cancel()
-            _audioSpec.value = preloadResult.spec
-            player.setMediaItem(upgradeItem, resumePos)
-            player.prepare()
-            player.playWhenReady = wasPlaying
-            val upgradeMsg = "已无缝切换至 ${upgrade.origin.label} · ${upgrade.quality.displayName}"
-            _state.value = _state.value.copy(
-                originLabel = upgrade.origin.label,
-                quality = upgrade.quality,
-                warning = upgradeMsg,
-            )
+            if (isStillCurrentTrack(track.id, generation)) {
+                clearSearchingWarningIfPresent()
+                if (currentResolved.url.startsWith("http")) {
+                    scheduleBackgroundTrackCache(track, currentResolved.url, effectiveCurrentQuality, generation)
+                }
+            }
         }
+    }
+
+    /**
+     * Incrementally pre-buffer [upgrade] starting at the current playback position (via HTTP Range
+     * seek inside Media3 [PreloadMediaSource] backed by [SimpleCache]) and swap ExoPlayer cleanly
+     * once [PlaybackUpgradePolicy.TARGET_PRELOAD_BUFFER_MS] ahead is buffered.
+     */
+    private suspend fun prebufferAndSwitchUpgrade(
+        track: Track,
+        upgrade: SourceManager.VerifiedUpgrade,
+        generation: Long,
+    ): UpgradeSwitchOutcome {
+        val cacheKey = if (upgrade.track.url.startsWith("http")) {
+            streamCacheKey(track, upgrade.effectiveQuality, upgrade.track.url)
+        } else {
+            null
+        }
+        val upgradeItem = buildMediaItem(track, upgrade.track.url, cacheKey)
+
+        // Allow at most 1 re-preload if the user scrubs far away or pauses mid-preload.
+        repeat(2) {
+            if (!isStillCurrentTrack(track.id, generation)) return UpgradeSwitchOutcome.ABORTED
+
+            val startPos = PlaybackUpgradePolicy.computePreloadStartMs(
+                currentPositionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = player.duration.coerceAtLeast(0L),
+                isPlaying = player.isPlaying,
+            ) ?: return UpgradeSwitchOutcome.TRACK_ENDING
+
+            val outcome = runSinglePreloadAttempt(
+                track = track,
+                upgrade = upgrade,
+                upgradeItem = upgradeItem,
+                preloadStartMs = startPos,
+                generation = generation,
+            )
+            if (outcome != UpgradeSwitchOutcome.REPRELOAD_NEEDED) return outcome
+        }
+        return UpgradeSwitchOutcome.FAILED
+    }
+
+    private suspend fun runSinglePreloadAttempt(
+        track: Track,
+        upgrade: SourceManager.VerifiedUpgrade,
+        upgradeItem: MediaItem,
+        preloadStartMs: Long,
+        generation: Long,
+    ): UpgradeSwitchOutcome {
+        val liveMainPosMs = AtomicLong(player.currentPosition.coerceAtLeast(0L))
+        val lastBufferedEndMs = AtomicLong(preloadStartMs)
+        val preloadDeferred = CompletableDeferred<PreloadOutcome>()
+
+        val preloadControl = object : PreloadMediaSource.PreloadControl {
+            override fun onSourcePrepared(mediaSource: PreloadMediaSource): Boolean =
+                !preloadDeferred.isCompleted
+
+            override fun onTracksSelected(mediaSource: PreloadMediaSource): Boolean =
+                !preloadDeferred.isCompleted
+
+            override fun onContinueLoadingRequested(
+                mediaSource: PreloadMediaSource,
+                bufferedDurationUs: Long,
+            ): Boolean {
+                if (preloadDeferred.isCompleted) return false
+                val bufMs = (bufferedDurationUs / 1_000L).coerceAtLeast(0L)
+                val bufEndMs = preloadStartMs + bufMs
+                lastBufferedEndMs.set(bufEndMs)
+                val ready = PlaybackUpgradePolicy.isPreloadReadyForSwitch(
+                    preloadStartMs = preloadStartMs,
+                    bufferedDurationMs = bufMs,
+                    livePositionMs = liveMainPosMs.get(),
+                    loadedToEnd = false,
+                )
+                if (ready) {
+                    preloadDeferred.complete(PreloadOutcome.Ready(bufferedEndMs = bufEndMs, loadedToEnd = false))
+                    return false
+                }
+                return true
+            }
+
+            override fun onLoadedToTheEndOfSource(mediaSource: PreloadMediaSource) {
+                preloadDeferred.complete(
+                    PreloadOutcome.Ready(bufferedEndMs = lastBufferedEndMs.get(), loadedToEnd = true),
+                )
+            }
+
+            override fun onLoadingUnableToContinue(mediaSource: PreloadMediaSource): Boolean {
+                val bufEnd = lastBufferedEndMs.get()
+                val effectiveStart = maxOf(preloadStartMs, liveMainPosMs.get())
+                if (bufEnd - effectiveStart >= PlaybackUpgradePolicy.MIN_SWITCH_AHEAD_MS) {
+                    preloadDeferred.complete(PreloadOutcome.Ready(bufferedEndMs = bufEnd, loadedToEnd = false))
+                } else {
+                    preloadDeferred.complete(PreloadOutcome.Failed("unable to continue preloading"))
+                }
+                return false
+            }
+
+            override fun onUsedByPlayer(mediaSource: PreloadMediaSource) = Unit
+
+            override fun onPreloadError(error: PreloadException, mediaSource: PreloadMediaSource) {
+                preloadDeferred.complete(PreloadOutcome.Failed(error.message ?: "preload error"))
+            }
+        }
+
+        val rendererCaps = Array(player.rendererCount) { idx -> player.getRenderer(idx).capabilities }
+        val preloadSource = PreloadMediaSource.Factory(
+            audioMediaSourceFactory,
+            preloadControl,
+            getOrCreatePreloadTrackSelector(),
+            preloadBandwidthMeter,
+            rendererCaps,
+            UpgradePreloadLoadControl(),
+            player.playbackLooper,
+        ).createMediaSource(upgradeItem)
+
+        activePreloadSource = preloadSource
+        var handedToPlayer = false
+        try {
+            preloadSource.preload(preloadStartMs * 1_000L)
+
+            val deadlineNanos = System.nanoTime() + PlaybackUpgradePolicy.PRELOAD_TIMEOUT_MS * 1_000_000L
+            var result: PreloadOutcome? = null
+            while (result == null) {
+                if (!isStillCurrentTrack(track.id, generation)) return UpgradeSwitchOutcome.ABORTED
+                val curPos = player.currentPosition.coerceAtLeast(0L)
+                liveMainPosMs.set(curPos)
+                val dur = player.duration.coerceAtLeast(0L)
+                if (dur > 0L && dur - curPos < PlaybackUpgradePolicy.MIN_REMAINING_FOR_UPGRADE_MS) {
+                    return UpgradeSwitchOutcome.TRACK_ENDING
+                }
+                val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    android.util.Log.d("PlaybackController", "upgrade preload timed out for ${upgrade.track.origin.label}@${upgrade.effectiveQuality.key}")
+                    return UpgradeSwitchOutcome.FAILED
+                }
+                result = withTimeoutOrNull(minOf(150L, remainingMs)) { preloadDeferred.await() }
+            }
+
+            val ready = when (result) {
+                is PreloadOutcome.Ready -> result
+                is PreloadOutcome.Failed -> {
+                    android.util.Log.d("PlaybackController", "upgrade preload failed: ${result.reason}")
+                    return UpgradeSwitchOutcome.FAILED
+                }
+            }
+
+            // Coordinate the exact switch moment so the user hears neither a backward repeat nor a
+            // forward skip, preferring zero-copy PreloadMediaPeriod reuse when right at preloadStartMs
+            // and falling back to instant SimpleCache playback if playback moved ahead while buffering.
+            while (true) {
+                if (!isStillCurrentTrack(track.id, generation)) return UpgradeSwitchOutcome.ABORTED
+                val curPos = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.coerceAtLeast(0L)
+                if (dur > 0L && dur - curPos < PlaybackUpgradePolicy.MIN_REMAINING_FOR_UPGRADE_MS) {
+                    return UpgradeSwitchOutcome.TRACK_ENDING
+                }
+                when (
+                    val decision = PlaybackUpgradePolicy.decideHandoffMode(
+                        preloadStartMs = preloadStartMs,
+                        bufferedEndMs = ready.bufferedEndMs,
+                        loadedToEnd = ready.loadedToEnd,
+                        livePositionMs = curPos,
+                        isPlaying = player.isPlaying,
+                    )
+                ) {
+                    is PlaybackUpgradePolicy.HandoffDecision.WaitForStart -> {
+                        delay(minOf(decision.waitMs, 50L).coerceAtLeast(16L))
+                    }
+                    is PlaybackUpgradePolicy.HandoffDecision.DirectPreloadPeriod -> {
+                        val wasPlaying = player.playWhenReady
+                        handedToPlayer = true
+                        if (activePreloadSource === preloadSource) activePreloadSource = null
+                        commitUpgradedStream(upgrade, upgrade.track.url)
+                        player.setMediaSource(preloadSource, decision.positionMs)
+                        player.prepare()
+                        player.playWhenReady = wasPlaying
+                        return UpgradeSwitchOutcome.SWITCHED
+                    }
+                    is PlaybackUpgradePolicy.HandoffDecision.CachedMediaItem -> {
+                        val wasPlaying = player.playWhenReady
+                        if (activePreloadSource === preloadSource) activePreloadSource = null
+                        runCatching { preloadSource.releasePreloadMediaSource() }
+                        handedToPlayer = true // already released above
+                        commitUpgradedStream(upgrade, upgrade.track.url)
+                        player.setMediaItem(upgradeItem, decision.positionMs)
+                        player.prepare()
+                        player.playWhenReady = wasPlaying
+                        return UpgradeSwitchOutcome.SWITCHED
+                    }
+                    PlaybackUpgradePolicy.HandoffDecision.RepreloadAtCurrent -> {
+                        return UpgradeSwitchOutcome.REPRELOAD_NEEDED
+                    }
+                }
+            }
+        } finally {
+            if (!handedToPlayer) {
+                if (activePreloadSource === preloadSource) activePreloadSource = null
+                runCatching { preloadSource.releasePreloadMediaSource() }
+            }
+        }
+    }
+
+    private fun commitUpgradedStream(upgrade: SourceManager.VerifiedUpgrade, streamUrl: String) {
+        activeStream = upgrade.track
+        probingUrl = streamUrl
+        probeJob?.cancel()
+        _audioSpec.value = upgrade.spec
+        val upgradeMsg = "已无缝切换至 ${upgrade.track.origin.label} · ${upgrade.effectiveQuality.displayName}"
+        _state.value = _state.value.copy(
+            originLabel = upgrade.track.origin.label,
+            quality = upgrade.effectiveQuality,
+            warning = upgradeMsg,
+        )
     }
 
     /**
@@ -923,7 +1317,7 @@ class PlaybackController(
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
         activeStream = null
-        player.setMediaItem(MediaItem.fromUri(url))
+        player.setMediaSource(directMediaSourceFactory.createMediaSource(MediaItem.fromUri(url)))
         player.prepare()
         player.playWhenReady = true
         _state.value = _state.value.copy(isMv = true, resolving = false, error = null)
@@ -996,6 +1390,8 @@ class PlaybackController(
     fun release() {
         resolveJob?.cancel()
         cancelBackgroundPlaybackJobs()
+        runCatching { preloadTrackSelectorInstance?.release() }
+        preloadTrackSelectorInstance = null
         clearOldPreloadFiles()
         scope.cancel()
         player.release()

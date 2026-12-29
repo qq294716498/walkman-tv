@@ -123,8 +123,37 @@ private class QishuiSonglist(
 
 private const val UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)"
 
-/** Kugou 概念版 signature signkey (from infSign.min.js). */
-private const val KG_CONCEPT_SIGNKEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+/** Kugou 概念版 / Web signature signkey (from infSign.min.js). */
+internal const val KG_CONCEPT_SIGNKEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+
+/** Kugou Android client signature signkey (matches lx-music-desktop `kg/util.js`). */
+internal const val KG_ANDROID_SIGNKEY = "OIlwieks28dk2k092lksi2UIkp"
+
+internal fun kugouSignatureParams(params: Map<String, String>, key: String, body: String = ""): String {
+    val sorted = params.entries.map { "${it.key}=${it.value}" }.sorted().joinToString("")
+    return com.walkman.tv.source.js.CryptoBridge.str2md5Raw("$key$sorted$body$key")
+}
+
+internal data class KugouShortLinkTarget(
+    val collectionId: String? = null,
+    val chain: String? = null,
+    val specialId: String? = null,
+)
+
+internal fun parseKugouShortLinkTarget(finalUrl: String): KugouShortLinkTarget {
+    val collectionId = Regex("global_(?:specialid|collection_id)=(collection_[0-9_]+)", RegexOption.IGNORE_CASE)
+        .find(finalUrl)?.groupValues?.getOrNull(1)
+    val chain = Regex("[?&]chain=([^&#]+)", RegexOption.IGNORE_CASE)
+        .find(finalUrl)?.groupValues?.getOrNull(1)
+        ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+        ?.takeIf { it.isNotBlank() }
+    val specialId = Regex("/special/single/(\\d+)\\.html", RegexOption.IGNORE_CASE)
+        .find(finalUrl)?.groupValues?.getOrNull(1)
+        ?: Regex("[?&]specialid=(\\d+)", RegexOption.IGNORE_CASE)
+            .find(finalUrl)?.groupValues?.getOrNull(1)
+            ?.takeIf { it != "0" }
+    return KugouShortLinkTarget(collectionId = collectionId, chain = chain, specialId = specialId)
+}
 
 // MARK: - Kuwo
 
@@ -530,27 +559,123 @@ private class KugouSonglist(private val http: CatalogHttp) : SonglistService {
     }
 
     override suspend fun fetchDetail(list: SonglistInfo): SonglistDetail {
-        // 概念版短链（t1.kugou.com/xxx）：先联网跟随跳转，从最终 URL 抽出 collection_ id。
-        val effectiveId = if (list.id.startsWith("http", ignoreCase = true)) {
+        // 概念版短链（t1.kugou.com/xxx）：先联网跟随跳转，从最终 URL 抽出 collection_id / chain / specialid。
+        val resolved = if (list.id.startsWith("http", ignoreCase = true)) {
             resolveConceptShortLink(list.id) ?: return SonglistDetail(list, emptyList())
+        } else if (list.id.startsWith("collection_")) {
+            KugouShortLinkTarget(collectionId = list.id)
         } else {
-            list.id
+            KugouShortLinkTarget(specialId = list.id)
         }
-        // 概念版歌单（酷狗概念版 App 分享）的 id 形如 collection_3_2122406585_2_0，走独立的
-        // 签名分页接口；普通歌单仍走老的 single html 抓 hash。
-        if (effectiveId.startsWith("collection_")) {
-            val hashes = fetchConceptHashes(effectiveId)
-            if (hashes.isEmpty()) return SonglistDetail(list, emptyList())
-            val tracks = resolveHashes(hashes)
-            return SonglistDetail(list.copy(trackCount = tracks.size), tracks)
+
+        // 概念版歌单（酷狗概念版 App 分享）的 id 形如 collection_3_2122406585_2_0：
+        // 依次尝试带 chain 的 m3ws zlist、概念版 getFileInfo、以及 Android 签名的 pubsongscdn.tx get_other_list_file。
+        val collectionId = resolved.collectionId
+        if (collectionId != null) {
+            var updatedInfo = list
+            val hashes = if (!resolved.chain.isNullOrBlank()) {
+                val zlist = fetchZlistByGcidChain(collectionId, resolved.chain, list)
+                if (zlist.first.isNotEmpty()) {
+                    updatedInfo = zlist.second
+                    zlist.first
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }.ifEmpty {
+                fetchConceptHashes(collectionId).ifEmpty {
+                    fetchGlobalSpecialIdHashes(collectionId)
+                }
+            }
+            if (hashes.isEmpty()) return SonglistDetail(updatedInfo, emptyList())
+            val tracks = resolveHashes(hashes.distinct())
+            return SonglistDetail(updatedInfo.copy(trackCount = tracks.size), tracks)
         }
-        val htmlUrl = "http://www2.kugou.kugou.com/yueku/v9/special/single/${list.id}-5-9999.html"
-        val html = runCatching { http.getText(htmlUrl, mapOf("User-Agent" to kgUA)) }.getOrNull()
-            ?: return SonglistDetail(list, emptyList())
-        val hashes = extractHashes(html)
+
+        val specialId = resolved.specialId ?: list.id
+        val htmlUrl = "http://www2.kugou.kugou.com/yueku/v9/special/single/$specialId-5-9999.html"
+        val htmlHashes = runCatching { http.getText(htmlUrl, mapOf("User-Agent" to kgUA)) }
+            .getOrNull()
+            ?.let(::extractHashes)
+            .orEmpty()
+        val hashes = htmlHashes.ifEmpty { fetchSpecialSongApiHashes(specialId) }
         if (hashes.isEmpty()) return SonglistDetail(list, emptyList())
-        val tracks = resolveHashes(hashes)
+        val tracks = resolveHashes(hashes.distinct())
         return SonglistDetail(list.copy(trackCount = tracks.size), tracks)
+    }
+
+    /**
+     * Fetch songs for a shared Kugou collection link carrying both `global_collection_id` and `chain`
+     * via `https://m3ws.kugou.com/v2/zlist/list` (Web signature).
+     */
+    private suspend fun fetchZlistByGcidChain(
+        collectionId: String,
+        chain: String,
+        fallbackInfo: SonglistInfo,
+    ): Pair<List<String>, SonglistInfo> {
+        val out = mutableListOf<String>()
+        var updatedInfo = fallbackInfo
+        var page = 1
+        val pageSize = 50
+        var totalCount = Int.MAX_VALUE
+        while (page <= 40 && out.size < totalCount) {
+            val clientTime = System.currentTimeMillis().toString()
+            val zlistHeaders = mapOf(
+                "mid" to clientTime,
+                "Referer" to "https://m3ws.kugou.com/share/index.php",
+                "User-Agent" to "Mozilla/5.0 (iPhone; CPU iPhone OS 11_0 like Mac OS X) AppleWebKit/604.1.38 (KHTML, like Gecko) Version/11.0 Mobile/15A372 Safari/604.1",
+                "dfid" to "-",
+                "clienttime" to clientTime,
+            )
+            val params = linkedMapOf(
+                "srcappid" to "2919",
+                "clientver" to "20000",
+                "clienttime" to clientTime,
+                "mid" to clientTime,
+                "uuid" to clientTime,
+                "dfid" to "-",
+                "listid" to "15",
+                "type" to "0",
+                "pagesize" to pageSize.toString(),
+                "global_collection_id" to collectionId,
+                "page" to page.toString(),
+                "share_type" to "collect",
+                "appid" to "1058",
+                "chain" to chain,
+            )
+            val signature = kugouSignatureParams(params, KG_CONCEPT_SIGNKEY)
+            val qs = params.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" } + "&signature=$signature"
+            val json = runCatching {
+                JSONObject(http.getText("https://m3ws.kugou.com/v2/zlist/list?$qs", zlistHeaders))
+            }.getOrNull() ?: break
+            val errCode = if (json.has("error_code")) json.optInt("error_code", 0)
+            else if (json.has("errcode")) json.optInt("errcode", 0)
+            else json.optInt("err_code", 0)
+            if (errCode != 0) break
+            val data = json.optJSONObject("data") ?: break
+            if (page == 1) {
+                val meta = data.optJSONArray("info")?.optJSONObject(0)
+                    ?: data.optJSONObject("info")?.optJSONObject("0")
+                if (meta != null) {
+                    val count = meta.optInt("count", 0)
+                    if (count > 0) totalCount = count
+                    updatedInfo = fallbackInfo.copy(
+                        name = meta.optString("name").decodeHtmlEntities().ifEmpty { fallbackInfo.name },
+                        author = meta.optString("list_create_username").decodeHtmlEntities().ifEmpty { fallbackInfo.author },
+                        picURL = meta.optString("pic").ifEmpty { null }?.replace("{size}", "240") ?: fallbackInfo.picURL,
+                    )
+                }
+            }
+            val listArr = data.optJSONObject("list")?.optJSONArray("info") ?: break
+            if (listArr.length() == 0) break
+            for (i in 0 until listArr.length()) {
+                listArr.optJSONObject(i)?.optString("hash")?.ifEmpty { null }?.uppercase()?.let(out::add)
+            }
+            if (listArr.length() < pageSize) break
+            page++
+        }
+        return out to updatedInfo
     }
 
     /**
@@ -572,8 +697,7 @@ private class KugouSonglist(private val http: CatalogHttp) : SonglistService {
                 "page" to page.toString(), "pagesize" to pageSize.toString(),
                 "area_code" to "1", "module" to "CloudList",
             )
-            val toSign = KG_CONCEPT_SIGNKEY + params.entries.joinToString("") { "${it.key}=${it.value}" } + KG_CONCEPT_SIGNKEY
-            val signature = com.walkman.tv.source.js.CryptoBridge.str2md5Raw(toSign)
+            val signature = kugouSignatureParams(params, KG_CONCEPT_SIGNKEY)
             val qs = params.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" } + "&signature=$signature"
             val json = runCatching {
                 JSONObject(http.getText("https://pubsongscdn.kugou.com/v2/get_other_list_file/getFileInfo?$qs", mapOf("User-Agent" to "Android712")))
@@ -591,11 +715,76 @@ private class KugouSonglist(private val http: CatalogHttp) : SonglistService {
         return out
     }
 
-    /** Follow a t1.kugou.com short link and pull the concept collection id out of the final URL. */
-    private suspend fun resolveConceptShortLink(shortUrl: String): String? {
+    /**
+     * Fallback for `collection_` playlists via Android-signed `pubsongscdn.tx.kugou.com/v2/get_other_list_file`
+     * (matches upstream `lx-music-desktop` `getSongListDetailByGlobalSpecialId`).
+     */
+    private suspend fun fetchGlobalSpecialIdHashes(collectionId: String): List<String> {
+        val out = mutableListOf<String>()
+        var page = 1
+        val pageSize = 100
+        while (page <= 30) {
+            val params = linkedMapOf(
+                "specialid" to "0",
+                "need_sort" to "1",
+                "module" to "CloudMusic",
+                "clientver" to "11409",
+                "pagesize" to pageSize.toString(),
+                "global_collection_id" to collectionId,
+                "userid" to "0",
+                "page" to page.toString(),
+                "type" to "1",
+                "area_code" to "1",
+                "appid" to "1005",
+            )
+            val signature = kugouSignatureParams(params, KG_ANDROID_SIGNKEY)
+            val qs = params.entries.joinToString("&") { "${it.key}=${urlEncode(it.value)}" } + "&signature=$signature"
+            val json = runCatching {
+                JSONObject(http.getText("http://pubsongscdn.tx.kugou.com/v2/get_other_list_file?$qs", mapOf("User-Agent" to "Android712")))
+            }.getOrNull() ?: break
+            val data = json.optJSONObject("data") ?: break
+            val info = data.optJSONArray("info") ?: break
+            if (info.length() == 0) break
+            for (i in 0 until info.length()) {
+                info.optJSONObject(i)?.optString("hash")?.ifEmpty { null }?.uppercase()?.let(out::add)
+            }
+            val count = data.optInt("count", 0)
+            if ((count > 0 && out.size >= count) || info.length() < pageSize) break
+            page++
+        }
+        return out
+    }
+
+    /**
+     * Fallback for numeric Kugou playlist IDs when the web HTML scrape yields no hashes:
+     * queries `mobilecdnbj.kugou.com/api/v3/special/song` JSON pages directly.
+     */
+    private suspend fun fetchSpecialSongApiHashes(specialId: String): List<String> {
+        val out = mutableListOf<String>()
+        var page = 1
+        val pageSize = 100
+        while (page <= 20) {
+            val url = "http://mobilecdnbj.kugou.com/api/v3/special/song?specialid=${urlEncode(specialId)}&page=$page&pagesize=$pageSize&plat=0&version=9108"
+            val data = runCatching {
+                JSONObject(http.getText(url, mapOf("User-Agent" to kgUA))).optJSONObject("data")
+            }.getOrNull() ?: break
+            val info = data.optJSONArray("info") ?: break
+            if (info.length() == 0) break
+            for (i in 0 until info.length()) {
+                info.optJSONObject(i)?.optString("hash")?.ifEmpty { null }?.uppercase()?.let(out::add)
+            }
+            val total = data.optInt("total", 0)
+            if ((total > 0 && out.size >= total) || info.length() < pageSize) break
+            page++
+        }
+        return out
+    }
+
+    /** Follow a t1.kugou.com short link and extract collectionId / chain / specialId from the final URL. */
+    private suspend fun resolveConceptShortLink(shortUrl: String): KugouShortLinkTarget? {
         val finalUrl = http.resolveFinalUrl(shortUrl, mapOf("User-Agent" to UA)) ?: return null
-        return Regex("global_(?:specialid|collection_id)=(collection_[0-9_]+)", RegexOption.IGNORE_CASE)
-            .find(finalUrl)?.groupValues?.getOrNull(1)
+        val target = parseKugouShortLinkTarget(finalUrl)
+        return target.takeIf { it.collectionId != null || it.specialId != null }
     }
 
     private fun extractHashes(html: String): List<String> {
@@ -623,7 +812,7 @@ private class KugouSonglist(private val http: CatalogHttp) : SonglistService {
         val body = JSONObject()
             .put("area_code", "1").put("show_privilege", 1).put("show_album_info", "1").put("is_publish", "")
             .put("appid", 1005).put("clientver", 11451).put("mid", "1").put("dfid", "-")
-            .put("clienttime", 1586163263991L).put("key", "OIlwieks28dk2k092lksi2UIkp")
+            .put("clienttime", 1586163263991L).put("key", KG_ANDROID_SIGNKEY)
             .put("fields", "album_info,author_name,audio_info,ori_audio_name,base,songname")
             .put("data", org.json.JSONArray().apply { hashes.forEach { put(JSONObject().put("hash", it)) } })
         val headers = mapOf(
@@ -666,6 +855,15 @@ private class KugouSonglist(private val http: CatalogHttp) : SonglistService {
         if (qs.isEmpty()) qs.add(Quality.K128)
         val extras = mutableMapOf("hash" to hash)
         albumId?.let { extras["albumId"] = it }
+        val base = d.optJSONObject("base")
+        val albumAudioId = listOf(
+            base?.opt("album_audio_id"),
+            d.opt("album_audio_id"),
+            base?.opt("audio_group_id"),
+            audio.opt("audio_group_id"),
+            d.opt("audio_group_id"),
+        ).firstNotNullOfOrNull { it?.toString()?.takeIf { s -> s.isNotEmpty() && s != "0" } }
+        albumAudioId?.let { extras["albumAudioId"] = it }
         // Kugou MV on the album_audio API: mv-related fields live inside audio_info.
         // Field name varies between API versions — best-effort across both common spellings.
         val mvKg = audio.optString("mvhash").ifEmpty { audio.optString("mv_hash") }

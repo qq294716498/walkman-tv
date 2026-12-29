@@ -154,4 +154,42 @@ class QishuiAndQualityTest {
         assertEquals("https://cdn.example.com/a.mp3", QishuiProtocol.decodeMediaUrl("//cdn.example.com/a.mp3"))
         assertEquals(null, QishuiProtocol.decodeMediaUrl("", "not-a-url"))
     }
+
+    @Test
+    fun qishuiAuthRetryCodesMatchUpstreamList() {
+        listOf(28001003, 28001007, 28001008, 10007).forEach { code ->
+            assertTrue("Expected $code to trigger auth refresh", QishuiProtocol.isAuthErrorCode(code))
+        }
+        listOf(0, 404, 500, 28001001).forEach { code ->
+            assertTrue("Expected $code NOT to trigger auth refresh", !QishuiProtocol.isAuthErrorCode(code))
+        }
+    }
+
+    @Test
+    fun qishuiEncryptedAudioDetectsAllUpstreamFieldVariants() {
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"encrypt_info":{"encrypt":true}}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"encrypt_info":{"spade_a":"abc"}}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"encrypt_info":{"SpadeA":"abc"}}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"spade_a":"abc"}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"SpadeA":"abc"}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"PlayAuth":"xyz"}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"play_auth":"xyz"}""")))
+        assertTrue(QishuiProtocol.isEncryptedAudio(org.json.JSONObject("""{"Encrypt":1}""")))
+        assertTrue(
+            !QishuiProtocol.isEncryptedAudio(
+                org.json.JSONObject("""{"main_url":"https://cdn.example/a.m4a","encrypt_info":{"encrypt":false}}"""),
+            ),
+        )
+    }
+
+    @Test
+    fun qishuiQualityRankMapsKnownTiers() {
+        assertEquals(3, QishuiProtocol.qualityRank("hi_res"))
+        assertEquals(3, QishuiProtocol.qualityRank("HIRES"))
+        assertEquals(2, QishuiProtocol.qualityRank("lossless"))
+        assertEquals(1, QishuiProtocol.qualityRank("higher"))
+        assertEquals(1, QishuiProtocol.qualityRank("highest"))
+        assertEquals(0, QishuiProtocol.qualityRank("medium"))
+        assertEquals(0, QishuiProtocol.qualityRank(null))
+    }
 }
